@@ -503,6 +503,45 @@ class ClickhouseApi:
             results.append(dict(zip(columns, row)))
         return results
 
+    @staticmethod
+    def _audit_quote_identifier(name):
+        return f'`{name.replace("`", "``")}`'
+
+    @staticmethod
+    def _audit_unwrap_type(field_type):
+        result = field_type.strip()
+        while True:
+            lower = result.lower()
+            if lower.startswith('nullable(') or lower.startswith('lowcardinality('):
+                result = result[result.index('(') + 1:-1].strip()
+                continue
+            return result
+
+    def get_records_after(self, table_name, field_names, primary_keys, primary_key_types, limit, start_value=None):
+        """Read a FINAL, primary-key ordered page for consistency auditing."""
+        if not primary_keys:
+            raise ValueError('primary_keys must not be empty')
+        if len(primary_keys) != len(primary_key_types):
+            raise ValueError('primary_keys and primary_key_types must have equal length')
+        fields = ', '.join(self._audit_quote_identifier(field) for field in field_names)
+        keys = ', '.join(self._audit_quote_identifier(key) for key in primary_keys)
+        database = self._audit_quote_identifier(self.database)
+        table = self._audit_quote_identifier(table_name)
+        query = f'SELECT {fields} FROM {database}.{table} FINAL'
+        parameters = None
+        if start_value is not None:
+            if len(start_value) != len(primary_keys):
+                raise ValueError('start_value and primary_keys must have equal length')
+            parameter_names = [f'audit_key_{idx}' for idx in range(len(primary_keys))]
+            values = ', '.join(
+                f'{{{name}:{field_type}}}'
+                for name, field_type in zip(parameter_names, primary_key_types)
+            )
+            parameters = dict(zip(parameter_names, start_value))
+            query += f' WHERE ({keys}) > ({values})'
+        query += f' ORDER BY {keys} LIMIT {int(limit)}'
+        return [tuple(row) for row in self.client.query(query, parameters=parameters).result_rows]
+
     def query(self, query: str):
         return self.client.query(query)
 

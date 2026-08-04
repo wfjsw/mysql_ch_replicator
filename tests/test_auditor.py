@@ -1,0 +1,182 @@
+from mysql_ch_replicator.auditor import ConsistencyAuditor
+from mysql_ch_replicator.table_structure import TableField, TableStructure
+
+
+def _structure(primary_keys=('id',)):
+    structure = TableStructure(
+        table_name='orders',
+        fields=[
+            TableField(name='id', field_type='UInt64'),
+            TableField(name='value', field_type='String'),
+        ],
+        primary_keys=list(primary_keys),
+    )
+    structure.preprocess()
+    return structure
+
+
+class _Config:
+    types_mapping = {}
+
+    def is_table_matches(self, table_name):
+        return True
+
+    def get_target_table_name(self, database, table_name):
+        assert database == 'source'
+        return f'{table_name}_replica'
+
+
+class _MysqlApi:
+    def __init__(self, records, primary_keys=('id',)):
+        self.records = records
+        self.primary_keys = list(primary_keys)
+        self.calls = []
+
+    def get_tables(self):
+        return ['orders']
+
+    def get_primary_keys(self, table_name):
+        assert table_name == 'orders'
+        return self.primary_keys
+
+    def get_table_create_statement(self, table_name):
+        return 'CREATE TABLE `orders` (`id` bigint, `value` varchar(255))'
+
+    def get_records_after(self, table_name, primary_keys, limit, start_value):
+        assert table_name == 'orders'
+        assert primary_keys == self.primary_keys
+        self.calls.append(start_value)
+        records = self.records
+        if start_value is not None:
+            records = [record for record in records if record[0] > start_value[0]]
+        return records[:limit]
+
+
+class _ClickhouseApi:
+    def __init__(self, records, primary_keys=('id',)):
+        self.records = records
+        self.structure = _structure(primary_keys)
+        self.calls = []
+
+    def get_table_structure(self, table_name):
+        assert table_name == 'orders_replica'
+        return self.structure
+
+    def get_records_after(self, table_name, field_names, primary_keys, primary_key_types, limit, start_value):
+        assert table_name == 'orders_replica'
+        assert field_names == ['id', 'value']
+        assert primary_keys == self.structure.primary_keys
+        self.calls.append(start_value)
+        records = self.records
+        if start_value is not None:
+            records = [record for record in records if record[0] > start_value[0]]
+        return records[:limit]
+
+
+class _Converter:
+    def __init__(self, mysql_structure):
+        self.mysql_structure = mysql_structure
+
+    def parse_mysql_table_structure(self, create_statement, required_table_name):
+        assert required_table_name == 'orders'
+        return self.mysql_structure
+
+    def convert_records(self, records, mysql_structure, clickhouse_structure):
+        assert mysql_structure is self.mysql_structure
+        return [tuple(record) for record in records]
+
+
+def _auditor(source_records, clickhouse_records, *, batch_size=1, max_differences=100, include_values=False,
+             source_primary_keys=('id',), clickhouse_primary_keys=('id',)):
+    auditor = ConsistencyAuditor.__new__(ConsistencyAuditor)
+    auditor.config = _Config()
+    auditor.database = 'source'
+    auditor.target_database = 'target'
+    auditor.single_table = None
+    auditor.batch_size = batch_size
+    auditor.max_differences = max_differences
+    auditor.include_values = include_values
+    auditor.mysql_api = _MysqlApi(source_records, source_primary_keys)
+    auditor.clickhouse_api = _ClickhouseApi(clickhouse_records, clickhouse_primary_keys)
+    auditor.converter = _Converter(_structure(source_primary_keys))
+    return auditor
+
+
+def test_audit_table_detects_missing_extra_and_different_rows_across_pages():
+    auditor = _auditor(
+        source_records=[(1, 'same'), (2, 'source value'), (4, 'only in mysql')],
+        clickhouse_records=[(1, 'same'), (2, 'clickhouse value'), (3, 'only in clickhouse')],
+    )
+
+    report = auditor.audit_table('orders')
+
+    assert report.error is None
+    assert report.target_table == 'orders_replica'
+    assert report.source_rows == 3
+    assert report.clickhouse_rows == 3
+    assert report.missing_in_clickhouse == 1
+    assert report.missing_in_mysql == 1
+    assert report.differing_rows == 1
+    assert report.differences == 3
+    assert [(sample['kind'], sample['primary_key']) for sample in report.samples] == [
+        ('different', (2,)),
+        ('missing_in_mysql', (3,)),
+        ('missing_in_clickhouse', (4,)),
+    ]
+    assert auditor.mysql_api.calls == [None, (1,), (2,), (4,)]
+    assert auditor.clickhouse_api.calls == [None, (1,), (2,), (3,)]
+
+
+def test_audit_table_caps_samples_but_counts_all_differences():
+    auditor = _auditor(
+        source_records=[(1, 'mysql'), (2, 'mysql')],
+        clickhouse_records=[(1, 'clickhouse'), (3, 'clickhouse')],
+        batch_size=10,
+        max_differences=1,
+        include_values=True,
+    )
+
+    report = auditor.audit_table('orders')
+
+    assert report.error is None
+    assert report.differing_rows == 1
+    assert report.missing_in_clickhouse == 1
+    assert report.missing_in_mysql == 1
+    assert report.differences == 3
+    assert len(report.samples) == 1
+    assert report.samples[0] == {
+        'kind': 'different',
+        'primary_key': (1,),
+        'mysql_hash': auditor._record_hash((1, 'mysql'), ('UInt64', 'String')),
+        'clickhouse_hash': auditor._record_hash((1, 'clickhouse'), ('UInt64', 'String')),
+        'different_columns': ['value'],
+        'mysql': {'id': 1, 'value': {'bytes': 'bXlzcWw='}},
+        'clickhouse': {'id': 1, 'value': {'bytes': 'Y2xpY2tob3VzZQ=='}},
+    }
+
+
+def test_audit_table_reports_unsupported_order_by_without_reading_rows():
+    auditor = _auditor(
+        source_records=[(1, 'source')],
+        clickhouse_records=[(1, 'clickhouse')],
+        clickhouse_primary_keys=('value',),
+    )
+
+    report = auditor.audit_table('orders')
+
+    assert 'ClickHouse ORDER BY differs from the source primary key' in report.error
+    assert report.source_rows == 0
+    assert report.clickhouse_rows == 0
+    assert auditor.mysql_api.calls == []
+    assert auditor.clickhouse_api.calls == []
+
+
+def test_type_aware_normalization_avoids_false_decimal_and_string_differences():
+    from decimal import Decimal
+
+    source = (1, Decimal('1.1'), b'payload')
+    clickhouse = (1, 1.1, 'payload')
+    field_types = ('UInt64', 'Float64', 'String')
+
+    assert ConsistencyAuditor._canonical_record(source, field_types) == \
+        ConsistencyAuditor._canonical_record(clickhouse, field_types)

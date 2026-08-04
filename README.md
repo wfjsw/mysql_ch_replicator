@@ -192,6 +192,41 @@ mysql_ch_replicator --config config.yaml run_all
 
 This will keep data in ClickHouse updating as you update data in MySQL. It will always be in sync.
 
+### Consistency Audit
+
+Audit current MariaDB and ClickHouse values without changing either database,
+the replication state, or local binlog files:
+
+```bash
+mysql_ch_replicator --config config.yaml --db mysql_db_name audit \
+  --audit-output audit.json
+```
+
+The auditor reads both databases in primary-key pages, applies the same value
+conversion used by replication, and queries ClickHouse with `FINAL`. Its JSON
+report separately counts rows missing in ClickHouse, rows missing in MariaDB,
+and rows with different values. By default it includes up to 100 mismatch
+samples as primary keys and hashes. Use `--audit-include-values` only when the
+report location is appropriate for source data, and use
+`--audit-max-differences` to change the sample cap.
+For differing rows, samples always name the differing columns; with
+`--audit-include-values`, values are emitted as field-name maps, making it
+easy to evaluate `created_at` and `updated_at` before remediation.
+
+The audit is read-only and safe to run alongside replication. Because the two
+databases are read independently, writes during an audit can produce transient
+candidate differences. Recheck candidate keys during a write pause before
+repairing them. In a continuously written system, prioritise candidate rows
+whose `updated_at` is older than the normal replication-delay window; rows
+changed recently should be rechecked after that window has elapsed. Tables
+without a declared MySQL primary key, with a text-like primary key (collation
+ordering differs between the databases), or whose
+ClickHouse `ORDER BY` differs from that primary key, are reported as unsupported
+instead of being compared unsafely.
+
+When `ignore_deletes` is enabled, target-only rows are expected by design. The
+report labels this condition but still counts such rows so they remain visible.
+
 ### One Time Data Copy
 
 If you just need to copy data once, and don't need continuous synchronization for all changes, you should do following:

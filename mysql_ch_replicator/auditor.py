@@ -1,0 +1,429 @@
+"""Read-only MariaDB to ClickHouse consistency auditing.
+
+The auditor intentionally does not read or modify replication state, local
+binlog files, or either database.  It compares rows after applying the same
+source-to-ClickHouse conversions used by the realtime replicator.
+"""
+
+import base64
+import datetime
+import hashlib
+import json
+import math
+import uuid
+from dataclasses import asdict, dataclass, field
+from decimal import Decimal
+from logging import getLogger
+
+from .clickhouse_api import ClickhouseApi
+from .config import Settings
+from .converter import MysqlToClickhouseConverter
+from .mysql_api import MySQLApi
+
+
+logger = getLogger(__name__)
+
+
+@dataclass
+class TableAuditReport:
+    table: str
+    target_table: str
+    source_rows: int = 0
+    clickhouse_rows: int = 0
+    missing_in_clickhouse: int = 0
+    missing_in_mysql: int = 0
+    differing_rows: int = 0
+    samples: list[dict] = field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def differences(self):
+        return self.missing_in_clickhouse + self.missing_in_mysql + self.differing_rows
+
+
+@dataclass
+class AuditReport:
+    source_database: str
+    target_database: str
+    started_at: str
+    finished_at: str | None = None
+    tables: list[TableAuditReport] = field(default_factory=list)
+    live_read_warning: str = (
+        'This is a read-only, best-effort audit. Writes during the audit can produce transient differences; '
+        'recheck candidate keys during a write pause before repair.'
+    )
+    target_only_rows_may_be_expected: bool = False
+
+    def to_dict(self):
+        data = asdict(self)
+        for table in data['tables']:
+            table['differences'] = (
+                table['missing_in_clickhouse']
+                + table['missing_in_mysql']
+                + table['differing_rows']
+            )
+        data['differences'] = sum(table['differences'] for table in data['tables'])
+        return data
+
+
+class ConsistencyAuditor:
+    """Compare current source and target values without performing repairs."""
+
+    def __init__(
+        self,
+        config: Settings,
+        database: str,
+        target_database: str | None = None,
+        table: str | None = None,
+        batch_size: int = 1000,
+        max_differences: int = 100,
+        include_values: bool = False,
+    ):
+        if batch_size <= 0:
+            raise ValueError('batch_size must be positive')
+        if max_differences < 0:
+            raise ValueError('max_differences must be non-negative')
+        self.config = config
+        self.database = database
+        self.target_database = target_database or config.target_databases.get(database, database)
+        self.single_table = table
+        self.batch_size = batch_size
+        self.max_differences = max_differences
+        self.include_values = include_values
+        self.mysql_api = MySQLApi(database, config.mysql, config.mysql_timezone, read_only=True)
+        self.clickhouse_api = ClickhouseApi(self.target_database, config.clickhouse, config.version_initial_value)
+        self.converter = MysqlToClickhouseConverter()
+        self.converter.types_mapping = config.types_mapping
+
+    @staticmethod
+    def _unwrap_clickhouse_type(field_type):
+        result = field_type.strip()
+        while True:
+            lower = result.lower()
+            if lower.startswith('nullable(') or lower.startswith('lowcardinality('):
+                result = result[result.index('(') + 1:-1].strip()
+                continue
+            return result
+
+    @classmethod
+    def _normalize_for_target_type(cls, value, field_type):
+        """Match the Python value ClickHouse stores for the configured type."""
+        if value is None:
+            return None
+        field_type = cls._unwrap_clickhouse_type(field_type).lower()
+        if field_type.startswith('float'):
+            return float(value)
+        if field_type.startswith('decimal'):
+            return Decimal(value)
+        if field_type == 'bool':
+            return bool(value)
+        if field_type.startswith(('string', 'fixedstring')):
+            if isinstance(value, str):
+                return value.encode('utf-8', errors='surrogateescape')
+            return bytes(value) if isinstance(value, bytearray) else value
+        if field_type.startswith('enum'):
+            return str(value).lower()
+        if field_type == 'uuid':
+            if isinstance(value, (bytes, bytearray)) and len(value) == 16:
+                return uuid.UUID(bytes=bytes(value))
+            return uuid.UUID(str(value))
+        return value
+
+    @staticmethod
+    def _canonical_value(value):
+        if isinstance(value, float):
+            if math.isnan(value):
+                return {'float': 'nan'}
+            if math.isinf(value):
+                return {'float': 'infinity' if value > 0 else '-infinity'}
+        if isinstance(value, (bytes, bytearray)):
+            if len(value) == 16:
+                try:
+                    return {'uuid': str(uuid.UUID(bytes=bytes(value)))}
+                except ValueError:
+                    pass
+            return {'bytes': base64.b64encode(bytes(value)).decode('ascii')}
+        if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+            return {'temporal': value.isoformat()}
+        if isinstance(value, Decimal):
+            return {'decimal': format(value, 'f')}
+        if isinstance(value, uuid.UUID):
+            return {'uuid': str(value)}
+        if isinstance(value, tuple):
+            return [ConsistencyAuditor._canonical_value(item) for item in value]
+        if isinstance(value, list):
+            return [ConsistencyAuditor._canonical_value(item) for item in value]
+        if isinstance(value, dict):
+            return {
+                str(key): ConsistencyAuditor._canonical_value(item)
+                for key, item in sorted(value.items(), key=lambda item: str(item[0]))
+            }
+        return value
+
+    @classmethod
+    def _canonical_record(cls, record, field_types):
+        return [
+            cls._canonical_value(cls._normalize_for_target_type(value, field_type))
+            for value, field_type in zip(record, field_types)
+        ]
+
+    @classmethod
+    def _canonical_record_by_field(cls, record, field_names, field_types):
+        return dict(zip(field_names, cls._canonical_record(record, field_types)))
+
+    @classmethod
+    def _record_hash(cls, record, field_types):
+        serialized = json.dumps(
+            cls._canonical_record(record, field_types),
+            sort_keys=True,
+            separators=(',', ':'),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+        return hashlib.sha256(serialized.encode('utf-8')).hexdigest()
+
+    @classmethod
+    def _key(cls, record, key_ids, key_types):
+        return tuple(
+            cls._canonical_value(cls._normalize_for_target_type(record[idx], field_type))
+            for idx, field_type in zip(key_ids, key_types)
+        )
+
+    @staticmethod
+    def _sortable_value(value, field_type):
+        """Normalize driver-specific key values while preserving key ordering."""
+        value = ConsistencyAuditor._normalize_for_target_type(value, field_type)
+        if isinstance(value, uuid.UUID):
+            return str(value)
+        if isinstance(value, (bytes, bytearray)):
+            if len(value) == 16:
+                try:
+                    return str(uuid.UUID(bytes=bytes(value)))
+                except ValueError:
+                    pass
+            return base64.b64encode(bytes(value)).decode('ascii')
+        if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+            return value.isoformat()
+        return value
+
+    @classmethod
+    def _key_for_order(cls, record, key_ids, key_types):
+        return tuple(cls._sortable_value(record[idx], field_type) for idx, field_type in zip(key_ids, key_types))
+
+    def _record_difference(
+            self, report, kind, key, field_names, field_types, source_record=None, clickhouse_record=None,
+    ):
+        if kind == 'missing_in_clickhouse':
+            report.missing_in_clickhouse += 1
+        elif kind == 'missing_in_mysql':
+            report.missing_in_mysql += 1
+        elif kind == 'different':
+            report.differing_rows += 1
+        else:
+            raise ValueError(f'unknown difference kind {kind}')
+
+        if len(report.samples) >= self.max_differences:
+            return
+        sample = {
+            'kind': kind,
+            'primary_key': key,
+            'mysql_hash': self._record_hash(source_record, field_types) if source_record is not None else None,
+            'clickhouse_hash': self._record_hash(clickhouse_record, field_types) if clickhouse_record is not None else None,
+        }
+        if kind == 'different':
+            source_values = self._canonical_record(source_record, field_types)
+            clickhouse_values = self._canonical_record(clickhouse_record, field_types)
+            sample['different_columns'] = [
+                name for name, source_value, clickhouse_value in zip(field_names, source_values, clickhouse_values)
+                if source_value != clickhouse_value
+            ]
+        if self.include_values:
+            sample['mysql'] = (
+                self._canonical_record_by_field(source_record, field_names, field_types)
+                if source_record is not None else None
+            )
+            sample['clickhouse'] = (
+                self._canonical_record_by_field(clickhouse_record, field_names, field_types)
+                if clickhouse_record is not None else None
+            )
+        report.samples.append(sample)
+
+    def _tables(self):
+        tables = self.mysql_api.get_tables()
+        tables = [table for table in tables if self.config.is_table_matches(table)]
+        if self.single_table:
+            if self.single_table not in tables:
+                raise ValueError(f'table {self.single_table} is not selected by the current configuration')
+            return [self.single_table]
+        return tables
+
+    def _get_structures(self, table_name):
+        primary_keys = self.mysql_api.get_primary_keys(table_name)
+        if not primary_keys:
+            raise ValueError('source table has no declared PRIMARY KEY')
+        create_statement = self.mysql_api.get_table_create_statement(table_name)
+        mysql_structure = self.converter.parse_mysql_table_structure(create_statement, required_table_name=table_name)
+        mysql_structure.primary_keys = primary_keys
+        mysql_structure.preprocess()
+        target_table_name = self.config.get_target_table_name(self.database, table_name)
+        clickhouse_structure = self.clickhouse_api.get_table_structure(target_table_name)
+        clickhouse_structure.preprocess()
+
+        mysql_fields = [field.name for field in mysql_structure.fields]
+        clickhouse_fields = [field.name for field in clickhouse_structure.fields]
+        if mysql_fields != clickhouse_fields:
+            raise ValueError(
+                'schema fields differ; audit requires identical source and ClickHouse field order '
+                f'(source={mysql_fields}, clickhouse={clickhouse_fields})'
+            )
+        if clickhouse_structure.primary_keys != primary_keys:
+            raise ValueError(
+                'ClickHouse ORDER BY differs from the source primary key; exact row identity is unsupported '
+                f'(source={primary_keys}, clickhouse={clickhouse_structure.primary_keys})'
+            )
+        primary_key_types = [clickhouse_structure.fields[mysql_fields.index(key)].field_type for key in primary_keys]
+        unsupported = [
+            field_type for field_type in primary_key_types
+            if not self._unwrap_clickhouse_type(field_type).lower().startswith(
+                ('int', 'uint', 'float', 'decimal', 'bool')
+            )
+        ]
+        if unsupported:
+            raise ValueError(
+                'audit does not support non-numeric primary keys because MariaDB and ClickHouse can order them '
+                f'differently (types={unsupported})'
+            )
+        return mysql_structure, clickhouse_structure, target_table_name
+
+    def audit_table(self, table_name):
+        target_table_name = self.config.get_target_table_name(self.database, table_name)
+        report = TableAuditReport(table=table_name, target_table=target_table_name)
+        try:
+            mysql_structure, clickhouse_structure, target_table_name = self._get_structures(table_name)
+            report.target_table = target_table_name
+            field_names = [field.name for field in clickhouse_structure.fields]
+            field_types = [field.field_type for field in clickhouse_structure.fields]
+            primary_keys = mysql_structure.primary_keys
+            key_ids = mysql_structure.primary_key_ids
+            key_types = [field_types[field_names.index(key)] for key in primary_keys]
+
+            source_after = None
+            clickhouse_after = None
+            source_records = []
+            clickhouse_records = []
+            source_index = 0
+            clickhouse_index = 0
+            source_done = False
+            clickhouse_done = False
+
+            def fetch_source():
+                nonlocal source_after, source_records, source_index, source_done
+                if source_done:
+                    return
+                raw_records = self.mysql_api.get_records_after(
+                    table_name, primary_keys, self.batch_size, source_after,
+                )
+                if not raw_records:
+                    source_done = True
+                    source_records = []
+                    return
+                source_after = tuple(raw_records[-1][idx] for idx in key_ids)
+                source_records = self.converter.convert_records(raw_records, mysql_structure, clickhouse_structure)
+                report.source_rows += len(source_records)
+                source_index = 0
+
+            def fetch_clickhouse():
+                nonlocal clickhouse_after, clickhouse_records, clickhouse_index, clickhouse_done
+                if clickhouse_done:
+                    return
+                clickhouse_records = self.clickhouse_api.get_records_after(
+                    target_table_name, field_names, primary_keys, key_types, self.batch_size, clickhouse_after,
+                )
+                if not clickhouse_records:
+                    clickhouse_done = True
+                    return
+                clickhouse_after = tuple(clickhouse_records[-1][field_names.index(key)] for key in primary_keys)
+                report.clickhouse_rows += len(clickhouse_records)
+                clickhouse_index = 0
+
+            fetch_source()
+            fetch_clickhouse()
+            while not source_done or not clickhouse_done:
+                if source_index >= len(source_records) and not source_done:
+                    fetch_source()
+                    continue
+                if clickhouse_index >= len(clickhouse_records) and not clickhouse_done:
+                    fetch_clickhouse()
+                    continue
+
+                source_record = source_records[source_index] if source_index < len(source_records) else None
+                clickhouse_record = clickhouse_records[clickhouse_index] if clickhouse_index < len(clickhouse_records) else None
+                if source_record is None:
+                    key = self._key(clickhouse_record, key_ids, key_types)
+                    self._record_difference(
+                        report, 'missing_in_mysql', key, field_names, field_types, clickhouse_record=clickhouse_record,
+                    )
+                    clickhouse_index += 1
+                    continue
+                if clickhouse_record is None:
+                    key = self._key(source_record, key_ids, key_types)
+                    self._record_difference(
+                        report, 'missing_in_clickhouse', key, field_names, field_types, source_record=source_record,
+                    )
+                    source_index += 1
+                    continue
+
+                source_key = self._key(source_record, key_ids, key_types)
+                clickhouse_key = self._key(clickhouse_record, key_ids, key_types)
+                source_order_key = self._key_for_order(source_record, key_ids, key_types)
+                clickhouse_order_key = self._key_for_order(clickhouse_record, key_ids, key_types)
+                if source_order_key < clickhouse_order_key:
+                    self._record_difference(
+                        report, 'missing_in_clickhouse', source_key, field_names, field_types, source_record=source_record,
+                    )
+                    source_index += 1
+                elif source_order_key > clickhouse_order_key:
+                    self._record_difference(
+                        report, 'missing_in_mysql', clickhouse_key, field_names, field_types, clickhouse_record=clickhouse_record,
+                    )
+                    clickhouse_index += 1
+                else:
+                    if self._canonical_record(source_record, field_types) != self._canonical_record(clickhouse_record, field_types):
+                        self._record_difference(
+                            report, 'different', source_key, field_names, field_types,
+                            source_record=source_record, clickhouse_record=clickhouse_record,
+                        )
+                    source_index += 1
+                    clickhouse_index += 1
+        except Exception as exc:
+            logger.exception('audit failed for %s.%s', self.database, table_name)
+            report.error = str(exc)
+        return report
+
+    def run(self):
+        started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        report = AuditReport(
+            self.database,
+            self.target_database,
+            started_at,
+            target_only_rows_may_be_expected=self.config.ignore_deletes,
+        )
+        for table_name in self._tables():
+            logger.info('auditing table %s.%s', self.database, table_name)
+            report.tables.append(self.audit_table(table_name))
+        report.finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        return report
+
+    def close(self):
+        """Close the read-only audit connections without touching replication state."""
+        self.mysql_api.close()
+        self.clickhouse_api.client.close()
+
+
+def write_report(report, output_path):
+    data = json.dumps(report.to_dict(), indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    if output_path:
+        with open(output_path, 'w', encoding='utf-8') as output:
+            output.write(data)
+            output.write('\n')
+    return data

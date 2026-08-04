@@ -14,6 +14,7 @@ from .binlog_replicator import BinlogReplicator
 from .db_optimizer import DbOptimizer
 from .monitoring import Monitoring
 from .runner import Runner
+from .auditor import ConsistencyAuditor, write_report
 
 
 def set_logging_config(tags, log_file=None, log_level_str=None):
@@ -147,6 +148,26 @@ def run_all(args, config: Settings):
     runner.run()
 
 
+def run_audit(args, config: Settings):
+    if not args.db:
+        raise Exception('need to pass --db argument')
+    set_logging_config(f'audit {args.db}', log_level_str=config.log_level)
+    auditor = ConsistencyAuditor(
+        config=config,
+        database=args.db,
+        target_database=args.target_db,
+        table=args.table,
+        batch_size=args.audit_batch_size,
+        max_differences=args.audit_max_differences,
+        include_values=args.audit_include_values,
+    )
+    try:
+        report = auditor.run()
+        print(write_report(report, args.audit_output))
+    finally:
+        auditor.close()
+
+
 def main():
     # Get version information
     try:
@@ -161,7 +182,7 @@ def main():
     parser.add_argument(
         "mode", help="run mode",
         type=str,
-        choices=["run_all", "binlog_replicator", "db_replicator", "monitoring", "db_optimizer"],
+        choices=["run_all", "binlog_replicator", "db_replicator", "monitoring", "db_optimizer", "audit"],
         nargs="?"
     )
     parser.add_argument("--config", help="config file path", default='config.yaml', type=str)
@@ -192,6 +213,22 @@ def main():
         "--skip_initial_replication", action="store_true",
         help="Skip initial replication and start realtime replication directly",
     )
+    parser.add_argument(
+        '--audit-batch-size', type=int, default=1000,
+        help='Rows read per source and ClickHouse audit page (audit mode only)',
+    )
+    parser.add_argument(
+        '--audit-max-differences', type=int, default=100,
+        help='Maximum mismatch samples written to the audit report (audit mode only)',
+    )
+    parser.add_argument(
+        '--audit-output', type=str, default=None,
+        help='Optional JSON report path (audit mode only)',
+    )
+    parser.add_argument(
+        '--audit-include-values', action='store_true',
+        help='Include source and ClickHouse values in mismatch samples (audit mode only)',
+    )
     args = parser.parse_args()
 
     # If no mode is provided, show help
@@ -211,6 +248,8 @@ def main():
         run_monitoring(args, config)
     if args.mode == 'run_all':
         run_all(args, config)
+    if args.mode == 'audit':
+        run_audit(args, config)
 
 
 if __name__ == '__main__':

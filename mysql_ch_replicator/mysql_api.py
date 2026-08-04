@@ -11,10 +11,11 @@ from .table_structure import TableStructure, TableField
 class MySQLApi:
     RECONNECT_INTERVAL = 3 * 60
 
-    def __init__(self, database: str, mysql_settings: MysqlSettings, mysql_timezone: str = 'UTC'):
+    def __init__(self, database: str, mysql_settings: MysqlSettings, mysql_timezone: str = 'UTC', read_only: bool = False):
         self.database = database
         self.mysql_settings = mysql_settings
         self.mysql_timezone = mysql_timezone
+        self.read_only = read_only
         self.last_connect_time = 0
         self.reconnect_if_required()
 
@@ -31,6 +32,8 @@ class MySQLApi:
             port=self.mysql_settings.port,
             user=self.mysql_settings.user,
             passwd=self.mysql_settings.password,
+            # Audit SELECTs must not hold one long InnoDB read transaction.
+            autocommit=self.read_only,
         )
         # Use charset from config if available
         if hasattr(self.mysql_settings, 'charset'):
@@ -92,6 +95,51 @@ class MySQLApi:
         res = self.cursor.fetchall()
         tables = [x[0] for x in res if x[1] == 'BASE TABLE']
         return tables
+
+    def get_primary_keys(self, table_name):
+        """Return declared primary-key columns in ordinal order."""
+        self.reconnect_if_required()
+        self.cursor.execute(
+            'SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE '
+            'WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND CONSTRAINT_NAME = \'PRIMARY\' '
+            'ORDER BY ORDINAL_POSITION',
+            (self.database, table_name),
+        )
+        return [row[0] for row in self.cursor.fetchall()]
+
+    def get_records_after(self, table_name, primary_keys, limit, start_value=None):
+        """Read a primary-key ordered page using bound parameters.
+
+        This is deliberately separate from ``get_records``: audit pagination
+        must support string, temporal, and composite keys without interpolating
+        values into SQL.
+        """
+        self.reconnect_if_required()
+        quote_identifier = lambda name: f'`{name.replace("`", "``")}`'
+        quoted_keys = ', '.join(quote_identifier(key) for key in primary_keys)
+        query = f'SELECT * FROM {quote_identifier(table_name)}'
+        params = []
+        if start_value is not None:
+            placeholders = ', '.join(['%s'] * len(primary_keys))
+            query += f' WHERE ({quoted_keys}) > ({placeholders})'
+            params.extend(start_value)
+        query += f' ORDER BY {quoted_keys} LIMIT %s'
+        params.append(limit)
+        self.cursor.execute(query, tuple(params))
+        records = self.cursor.fetchall()
+
+        if self.mysql_timezone and self.mysql_timezone != 'UTC':
+            tz = zoneinfo.ZoneInfo(self.mysql_timezone)
+            normalized_records = []
+            for row in records:
+                normalized_records.append(tuple(
+                    value.replace(tzinfo=tz)
+                    if isinstance(value, datetime.datetime) and value.tzinfo is None
+                    else value
+                    for value in row
+                ))
+            return normalized_records
+        return [tuple(row) for row in records]
 
     def get_binlog_files(self):
         self.reconnect_if_required()
