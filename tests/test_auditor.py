@@ -17,6 +17,7 @@ def _structure(primary_keys=('id',)):
 
 class _Config:
     types_mapping = {}
+    ignore_deletes = False
 
     def is_table_matches(self, table_name):
         return True
@@ -96,6 +97,7 @@ def _auditor(source_records, clickhouse_records, *, batch_size=1, max_difference
     auditor.batch_size = batch_size
     auditor.max_differences = max_differences
     auditor.include_values = include_values
+    auditor.event_writer = None
     auditor.mysql_api = _MysqlApi(source_records, source_primary_keys)
     auditor.clickhouse_api = _ClickhouseApi(clickhouse_records, clickhouse_primary_keys)
     auditor.converter = _Converter(_structure(source_primary_keys))
@@ -180,3 +182,62 @@ def test_type_aware_normalization_avoids_false_decimal_and_string_differences():
 
     assert ConsistencyAuditor._canonical_record(source, field_types) == \
         ConsistencyAuditor._canonical_record(clickhouse, field_types)
+
+
+class _EventWriter:
+    def __init__(self):
+        self.events = []
+
+    def write(self, event):
+        self.events.append(event)
+
+
+def test_audit_streams_each_sampled_difference_before_table_completion():
+    auditor = _auditor(
+        source_records=[(1, 'source value')],
+        clickhouse_records=[(1, 'clickhouse value')],
+    )
+    writer = _EventWriter()
+    auditor.event_writer = writer
+
+    report = auditor.audit_table('orders')
+
+    assert report.differing_rows == 1
+    assert writer.events == [{
+        'record_type': 'audit_difference',
+        'source_database': 'source',
+        'target_database': 'target',
+        'table': 'orders',
+        'target_table': 'orders_replica',
+        'kind': 'different',
+        'primary_key': (1,),
+        'mysql_hash': auditor._record_hash((1, 'source value'), ('UInt64', 'String')),
+        'clickhouse_hash': auditor._record_hash((1, 'clickhouse value'), ('UInt64', 'String')),
+        'different_columns': ['value'],
+    }]
+
+
+def test_run_streams_lifecycle_and_reports_capped_records():
+    auditor = _auditor(
+        source_records=[(1, 'mysql'), (2, 'mysql')],
+        clickhouse_records=[(1, 'clickhouse'), (3, 'clickhouse')],
+        batch_size=10,
+        max_differences=1,
+    )
+    writer = _EventWriter()
+    auditor.event_writer = writer
+
+    report = auditor.run()
+
+    assert [event['record_type'] for event in writer.events] == [
+        'audit_started',
+        'audit_table_started',
+        'audit_difference',
+        'audit_table_complete',
+        'audit_complete',
+    ]
+    assert writer.events[-2]['differences'] == 3
+    assert writer.events[-2]['emitted_difference_records'] == 1
+    assert writer.events[-2]['difference_records_omitted'] == 2
+    assert writer.events[-1]['tables'][0]['difference_records_omitted'] == 2
+    assert report.tables[0].differences == 3

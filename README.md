@@ -199,16 +199,22 @@ the replication state, or local binlog files:
 
 ```bash
 mysql_ch_replicator --config config.yaml --db mysql_db_name audit \
-  --audit-output audit.json
+  --audit-output audit.jsonl
 ```
 
 The auditor reads both databases in primary-key pages, applies the same value
-conversion used by replication, and queries ClickHouse with `FINAL`. Its JSON
-report separately counts rows missing in ClickHouse, rows missing in MariaDB,
-and rows with different values. By default it includes up to 100 mismatch
-samples as primary keys and hashes. Use `--audit-include-values` only when the
-report location is appropriate for source data, and use
-`--audit-max-differences` to change the sample cap.
+conversion used by replication, and queries ClickHouse with `FINAL`. It writes
+JSONL as the audit runs: `audit_started`, each sampled `audit_difference`, an
+`audit_table_complete` record for every table, then `audit_complete`. This
+leaves already-written results available if the audit is interrupted. Table
+summaries separately count rows missing in ClickHouse, rows missing in MariaDB,
+and rows with different values. By default it writes at most 100 difference
+records per table; use `--audit-max-differences` to change that cap.
+Each table and final summary reports how many difference records were emitted
+and omitted by that cap; aggregate counts are always complete.
+Without `--audit-output`, JSONL is written to standard output. Use
+`--audit-include-values` only when the report location is appropriate for
+source data.
 For differing rows, samples always name the differing columns; with
 `--audit-include-values`, values are emitted as field-name maps, making it
 easy to evaluate `created_at` and `updated_at` before remediation.

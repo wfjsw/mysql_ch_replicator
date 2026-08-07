@@ -10,6 +10,7 @@ import datetime
 import hashlib
 import json
 import math
+import sys
 import uuid
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
@@ -22,6 +23,23 @@ from .mysql_api import MySQLApi
 
 
 logger = getLogger(__name__)
+
+
+class JsonlAuditWriter:
+    """Write durable audit events without retaining the full result in memory."""
+
+    def __init__(self, output_path=None):
+        self.output = open(output_path, 'w', encoding='utf-8') if output_path else sys.stdout
+        self.owns_output = output_path is not None
+
+    def write(self, event):
+        self.output.write(json.dumps(event, sort_keys=True, ensure_ascii=False, allow_nan=False))
+        self.output.write('\n')
+        self.output.flush()
+
+    def close(self):
+        if self.owns_output:
+            self.output.close()
 
 
 @dataclass
@@ -65,6 +83,15 @@ class AuditReport:
         data['differences'] = sum(table['differences'] for table in data['tables'])
         return data
 
+    def summary_dict(self):
+        """Return completion metadata without repeating streamed difference records."""
+        data = self.to_dict()
+        for table, table_report in zip(data['tables'], self.tables):
+            del table['samples']
+            table['emitted_difference_records'] = len(table_report.samples)
+            table['difference_records_omitted'] = table['differences'] - len(table_report.samples)
+        return data
+
 
 class ConsistencyAuditor:
     """Compare current source and target values without performing repairs."""
@@ -78,6 +105,7 @@ class ConsistencyAuditor:
         batch_size: int = 1000,
         max_differences: int = 100,
         include_values: bool = False,
+        event_writer: JsonlAuditWriter | None = None,
     ):
         if batch_size <= 0:
             raise ValueError('batch_size must be positive')
@@ -90,10 +118,16 @@ class ConsistencyAuditor:
         self.batch_size = batch_size
         self.max_differences = max_differences
         self.include_values = include_values
+        self.event_writer = event_writer
         self.mysql_api = MySQLApi(database, config.mysql, config.mysql_timezone, read_only=True)
         self.clickhouse_api = ClickhouseApi(self.target_database, config.clickhouse, config.version_initial_value)
         self.converter = MysqlToClickhouseConverter()
         self.converter.types_mapping = config.types_mapping
+
+    def _emit(self, event):
+        event_writer = getattr(self, 'event_writer', None)
+        if event_writer is not None:
+            event_writer.write(event)
 
     @staticmethod
     def _unwrap_clickhouse_type(field_type):
@@ -247,6 +281,14 @@ class ConsistencyAuditor:
                 if clickhouse_record is not None else None
             )
         report.samples.append(sample)
+        self._emit({
+            'record_type': 'audit_difference',
+            'source_database': self.database,
+            'target_database': self.target_database,
+            'table': report.table,
+            'target_table': report.target_table,
+            **sample,
+        })
 
     def _tables(self):
         tables = self.mysql_api.get_tables()
@@ -408,22 +450,53 @@ class ConsistencyAuditor:
             started_at,
             target_only_rows_may_be_expected=self.config.ignore_deletes,
         )
-        for table_name in self._tables():
-            logger.info('auditing table %s.%s', self.database, table_name)
-            report.tables.append(self.audit_table(table_name))
+        self._emit({
+            'record_type': 'audit_started',
+            'format_version': 1,
+            'source_database': report.source_database,
+            'target_database': report.target_database,
+            'started_at': report.started_at,
+            'live_read_warning': report.live_read_warning,
+            'target_only_rows_may_be_expected': report.target_only_rows_may_be_expected,
+            'max_difference_records_per_table': self.max_differences,
+        })
+        try:
+            for table_name in self._tables():
+                logger.info('auditing table %s.%s', self.database, table_name)
+                self._emit({
+                    'record_type': 'audit_table_started',
+                    'source_database': self.database,
+                    'target_database': self.target_database,
+                    'table': table_name,
+                })
+                table_report = self.audit_table(table_name)
+                report.tables.append(table_report)
+                table_summary = asdict(table_report)
+                del table_summary['samples']
+                table_summary['differences'] = table_report.differences
+                table_summary['emitted_difference_records'] = len(table_report.samples)
+                table_summary['difference_records_omitted'] = table_report.differences - len(table_report.samples)
+                self._emit({
+                    'record_type': 'audit_table_complete',
+                    'source_database': self.database,
+                    'target_database': self.target_database,
+                    **table_summary,
+                })
+        except Exception as exc:
+            report.finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            self._emit({
+                'record_type': 'audit_failed',
+                'source_database': self.database,
+                'target_database': self.target_database,
+                'finished_at': report.finished_at,
+                'error': str(exc),
+            })
+            raise
         report.finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self._emit({'record_type': 'audit_complete', **report.summary_dict()})
         return report
 
     def close(self):
         """Close the read-only audit connections without touching replication state."""
         self.mysql_api.close()
         self.clickhouse_api.client.close()
-
-
-def write_report(report, output_path):
-    data = json.dumps(report.to_dict(), indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
-    if output_path:
-        with open(output_path, 'w', encoding='utf-8') as output:
-            output.write(data)
-            output.write('\n')
-    return data

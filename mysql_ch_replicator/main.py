@@ -14,7 +14,7 @@ from .binlog_replicator import BinlogReplicator
 from .db_optimizer import DbOptimizer
 from .monitoring import Monitoring
 from .runner import Runner
-from .auditor import ConsistencyAuditor, write_report
+from .auditor import ConsistencyAuditor, JsonlAuditWriter
 
 
 def set_logging_config(tags, log_file=None, log_level_str=None):
@@ -152,20 +152,26 @@ def run_audit(args, config: Settings):
     if not args.db:
         raise Exception('need to pass --db argument')
     set_logging_config(f'audit {args.db}', log_level_str=config.log_level)
-    auditor = ConsistencyAuditor(
-        config=config,
-        database=args.db,
-        target_database=args.target_db,
-        table=args.table,
-        batch_size=args.audit_batch_size,
-        max_differences=args.audit_max_differences,
-        include_values=args.audit_include_values,
-    )
+    writer = JsonlAuditWriter(args.audit_output)
+    auditor = None
     try:
-        report = auditor.run()
-        print(write_report(report, args.audit_output))
+        auditor = ConsistencyAuditor(
+            config=config,
+            database=args.db,
+            target_database=args.target_db,
+            table=args.table,
+            batch_size=args.audit_batch_size,
+            max_differences=args.audit_max_differences,
+            include_values=args.audit_include_values,
+            event_writer=writer,
+        )
+        auditor.run()
     finally:
-        auditor.close()
+        try:
+            if auditor is not None:
+                auditor.close()
+        finally:
+            writer.close()
 
 
 def main():
@@ -223,7 +229,7 @@ def main():
     )
     parser.add_argument(
         '--audit-output', type=str, default=None,
-        help='Optional JSON report path (audit mode only)',
+        help='Optional JSONL event-stream path (audit mode only)',
     )
     parser.add_argument(
         '--audit-include-values', action='store_true',
