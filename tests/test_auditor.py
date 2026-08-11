@@ -1,5 +1,7 @@
 from mysql_ch_replicator.auditor import ConsistencyAuditor, OnlineRepairer
 from mysql_ch_replicator.table_structure import TableField, TableStructure
+import datetime
+import zoneinfo
 
 
 def _structure(primary_keys=('id',)):
@@ -223,6 +225,14 @@ def test_type_aware_normalization_avoids_false_decimal_and_string_differences():
 
     assert ConsistencyAuditor._canonical_record(source, field_types) == \
         ConsistencyAuditor._canonical_record(clickhouse, field_types)
+
+
+def test_timezone_less_datetime64_compares_mysql_and_clickhouse_instants():
+    source = datetime.datetime(2026, 8, 11, 14, 30, tzinfo=zoneinfo.ZoneInfo('America/Chicago'))
+    clickhouse = datetime.datetime(2026, 8, 11, 19, 30)
+
+    assert ConsistencyAuditor._canonical_record((source,), ('Nullable(DateTime64(3))',)) == \
+        ConsistencyAuditor._canonical_record((clickhouse,), ('Nullable(DateTime64(3))',))
 
 
 class _EventWriter:

@@ -161,6 +161,14 @@ class ConsistencyAuditor:
             if isinstance(value, (bytes, bytearray)) and len(value) == 16:
                 return uuid.UUID(bytes=bytes(value))
             return uuid.UUID(str(value))
+        if field_type.startswith('datetime') and isinstance(value, datetime.datetime):
+            # MySQLApi attaches ``mysql_timezone`` to values it reads.  A
+            # timezone-less ClickHouse DateTime64 is stored as an epoch and is
+            # returned by clickhouse-connect as a naive UTC datetime.  Compare the
+            # same representation so a correct row is not repaired solely because
+            # one driver carries tzinfo and the other does not.
+            if value.tzinfo is not None:
+                return value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
         return value
 
     @staticmethod
