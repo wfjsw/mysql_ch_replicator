@@ -188,12 +188,17 @@ def run_repair(args, config: Settings):
             table=args.table,
             batch_size=args.audit_batch_size,
             repair_batch_size=args.repair_batch_size,
+            delete_missing_in_mysql=args.repair_delete_missing_in_mysql,
             max_differences=args.audit_max_differences,
             include_values=args.audit_include_values,
             event_writer=writer,
         )
         repairer.run()
-        logging.info('repaired %s current source rows', repairer.repaired_rows)
+        logging.info(
+            'repaired %s current source rows and deleted %s target-only rows',
+            repairer.repaired_rows,
+            repairer.deleted_rows,
+        )
     finally:
         try:
             if repairer is not None:
@@ -266,6 +271,13 @@ def main():
     parser.add_argument(
         '--repair-batch-size', type=int, default=1000,
         help='Rows per ClickHouse repair insert (repair mode only)',
+    )
+    parser.add_argument(
+        '--repair-delete-missing-in-mysql', action='store_true',
+        help=(
+            'Delete ClickHouse rows reported as missing in MySQL. Use only when '
+            'those rows are known to be stale, not deletes still pending replication.'
+        ),
     )
     args = parser.parse_args()
 

@@ -62,6 +62,7 @@ class _ClickhouseApi:
         self.calls = []
         self.version_initial_value = 0
         self.insert_calls = []
+        self.erase_calls = []
 
     def get_table_structure(self, table_name):
         assert table_name == 'orders_replica'
@@ -83,6 +84,9 @@ class _ClickhouseApi:
 
     def insert(self, table_name, records, table_structure=None, record_versions=None):
         self.insert_calls.append((table_name, list(records), table_structure, list(record_versions)))
+
+    def erase(self, table_name, field_name, field_values):
+        self.erase_calls.append((table_name, list(field_name), list(field_values)))
 
 
 class _Converter:
@@ -123,6 +127,10 @@ def _repairer(*args, repair_batch_size=1000, **kwargs):
     auditor._repair_records = {}
     auditor._repair_versions = {}
     auditor.repaired_rows = 0
+    auditor.deleted_rows = 0
+    auditor.delete_missing_in_mysql = False
+    auditor._delete_keys = {}
+    auditor._repair_primary_keys = {}
     return auditor
 
 
@@ -198,6 +206,23 @@ def test_online_repair_reinserts_only_current_source_rows_at_reserved_version():
         repairer.clickhouse_api.structure,
         [43, 43],
     )]
+
+
+def test_online_repair_deletes_target_only_rows_only_when_explicitly_enabled():
+    repairer = _repairer(
+        source_records=[(1, 'same')],
+        clickhouse_records=[(1, 'same'), (3, 'stale')],
+        batch_size=10,
+    )
+    repairer.delete_missing_in_mysql = True
+
+    repairer.audit_table('orders')
+    repairer._flush_deletes('orders')
+
+    assert repairer.clickhouse_api.insert_calls == []
+    assert repairer.clickhouse_api.erase_calls == [
+        ('orders_replica', ['id'], ['3']),
+    ]
 
 
 def test_audit_table_reports_unsupported_order_by_without_reading_rows():

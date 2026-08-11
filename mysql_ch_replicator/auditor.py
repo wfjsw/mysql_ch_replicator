@@ -523,24 +523,32 @@ class OnlineRepairer(ConsistencyAuditor):
     event was still in flight during the scan.
     """
 
-    def __init__(self, *args, repair_batch_size=1000, **kwargs):
+    def __init__(self, *args, repair_batch_size=1000, delete_missing_in_mysql=False, **kwargs):
         super().__init__(*args, **kwargs)
         if repair_batch_size <= 0:
             raise ValueError('repair_batch_size must be positive')
         self.repair_batch_size = repair_batch_size
+        self.delete_missing_in_mysql = delete_missing_in_mysql
         self._repair_structures = {}
         self._repair_records = {}
+        self._delete_keys = {}
+        self._repair_primary_keys = {}
         self._repair_versions = {}
         self.repaired_rows = 0
+        self.deleted_rows = 0
 
     def _get_structures(self, table_name):
         structures = super()._get_structures(table_name)
-        _, clickhouse_structure, target_table_name = structures
+        mysql_structure, clickhouse_structure, target_table_name = structures
         max_version = self.clickhouse_api.get_max_record_version(target_table_name)
         if max_version is None:
             max_version = self.clickhouse_api.version_initial_value
         self._repair_structures[table_name] = (target_table_name, clickhouse_structure)
         self._repair_records.setdefault(table_name, [])
+        self._delete_keys.setdefault(table_name, [])
+        # The auditor only supports numeric keys, so their canonical values can be
+        # safely rendered as the tuple literals expected by ClickHouseApi.erase().
+        self._repair_primary_keys[table_name] = list(mysql_structure.primary_keys)
         self._repair_versions[table_name] = int(max_version) + 1
         return structures
 
@@ -559,14 +567,38 @@ class OnlineRepairer(ConsistencyAuditor):
         self.repaired_rows += len(records)
         self._repair_records[table_name] = []
 
+    def _flush_deletes(self, table_name):
+        keys = self._delete_keys.get(table_name, [])
+        if not keys:
+            return
+        target_table_name, _ = self._repair_structures[table_name]
+        field_values = [','.join(map(str, key)) for key in keys]
+        self.clickhouse_api.erase(
+            target_table_name,
+            self._repair_primary_keys[table_name],
+            field_values,
+        )
+        self.deleted_rows += len(keys)
+        self._delete_keys[table_name] = []
+
     def _record_difference(
             self, report, kind, key, field_names, field_types, source_record=None, clickhouse_record=None,
     ):
         super()._record_difference(
             report, kind, key, field_names, field_types, source_record, clickhouse_record,
         )
-        # Target-only rows may be valid deletes still propagating.  Only insert the
-        # authoritative current source row for missing/different target rows.
+        # Target-only rows may be valid deletes still propagating.  Delete them only
+        # when the operator has explicitly asserted this is safe for the table.
+        if kind == 'missing_in_mysql':
+            if self.delete_missing_in_mysql:
+                keys = self._delete_keys[report.table]
+                keys.append(key)
+                if len(keys) >= self.repair_batch_size:
+                    self._flush_deletes(report.table)
+            return
+
+        # Only insert the authoritative current source row for missing/different
+        # target rows.
         if kind not in ('missing_in_clickhouse', 'different'):
             return
         records = self._repair_records[report.table]
@@ -579,8 +611,10 @@ class OnlineRepairer(ConsistencyAuditor):
             report = super().run()
             for table_name in list(self._repair_records):
                 self._flush_repairs(table_name)
+                self._flush_deletes(table_name)
             return report
         finally:
             # Do not discard a partial batch after a later table reports an error.
             for table_name in list(self._repair_records):
                 self._flush_repairs(table_name)
+                self._flush_deletes(table_name)
