@@ -179,6 +179,7 @@ class RowsEvent(BinLogEvent):
                 cols_bitmap,
                 unsigned,
                 i,
+                name,
             )
 
             if BitGet(cols_bitmap, i) != 0:
@@ -195,8 +196,8 @@ class RowsEvent(BinLogEvent):
         cols_bitmap,
         unsigned,
         i,
+        name,
     ):
-        name = self.table_map[self.table_id].columns[i].name
         if BitGet(cols_bitmap, i) == 0:
             # This block is executed when binlog_row_image = MINIMAL or
             # FULL_NODUP (for unchanged columns in the after-image).

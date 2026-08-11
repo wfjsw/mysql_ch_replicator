@@ -20,6 +20,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from mysql_ch_replicator.pymysqlreplication.constants import NONE_SOURCE
+from mysql_ch_replicator.pymysqlreplication.row_event import RowsEvent
 
 
 # ---------------------------------------------------------------------------
@@ -187,3 +188,29 @@ def test_full_nodup_only_primary_key_in_ai():
     assert row["after_values"] == {"id": 5, "name": "Charlie-Updated", "score": 99}
     assert "id" not in row["after_none_sources"]
     assert "score" not in row["after_none_sources"]
+
+
+def test_full_nodup_tracks_omitted_columns_without_binlog_column_names():
+    """FULL_NODUP must preserve bitmap markers when metadata names are absent.
+
+    `_read_column_data` assigns UNKNOWN_COL<n> when MariaDB does not send
+    column-name metadata. The omitted-column marker has to use that resolved
+    name too; otherwise the after-image merge treats it as a real NULL.
+    """
+    event = RowsEvent.__new__(RowsEvent)
+    event._RowsEvent__none_sources = {}
+
+    event._RowsEvent__read_values_name(
+        column=None,
+        null_bitmap=b'\x00',
+        null_bitmap_index=0,
+        is_partial=False,
+        cols_bitmap=b'\x00',
+        unsigned=False,
+        i=0,
+        name='UNKNOWN_COL0',
+    )
+
+    assert event._get_none_sources({'UNKNOWN_COL0': None}) == {
+        'UNKNOWN_COL0': NONE_SOURCE.COLS_BITMAP,
+    }
