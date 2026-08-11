@@ -1,4 +1,4 @@
-from mysql_ch_replicator.auditor import ConsistencyAuditor
+from mysql_ch_replicator.auditor import ConsistencyAuditor, OnlineRepairer
 from mysql_ch_replicator.table_structure import TableField, TableStructure
 
 
@@ -58,6 +58,8 @@ class _ClickhouseApi:
         self.records = records
         self.structure = _structure(primary_keys)
         self.calls = []
+        self.version_initial_value = 0
+        self.insert_calls = []
 
     def get_table_structure(self, table_name):
         assert table_name == 'orders_replica'
@@ -72,6 +74,13 @@ class _ClickhouseApi:
         if start_value is not None:
             records = [record for record in records if record[0] > start_value[0]]
         return records[:limit]
+
+    def get_max_record_version(self, table_name):
+        assert table_name == 'orders_replica'
+        return 42
+
+    def insert(self, table_name, records, table_structure=None, record_versions=None):
+        self.insert_calls.append((table_name, list(records), table_structure, list(record_versions)))
 
 
 class _Converter:
@@ -101,6 +110,17 @@ def _auditor(source_records, clickhouse_records, *, batch_size=1, max_difference
     auditor.mysql_api = _MysqlApi(source_records, source_primary_keys)
     auditor.clickhouse_api = _ClickhouseApi(clickhouse_records, clickhouse_primary_keys)
     auditor.converter = _Converter(_structure(source_primary_keys))
+    return auditor
+
+
+def _repairer(*args, repair_batch_size=1000, **kwargs):
+    auditor = _auditor(*args, **kwargs)
+    auditor.__class__ = OnlineRepairer
+    auditor.repair_batch_size = repair_batch_size
+    auditor._repair_structures = {}
+    auditor._repair_records = {}
+    auditor._repair_versions = {}
+    auditor.repaired_rows = 0
     return auditor
 
 
@@ -155,6 +175,27 @@ def test_audit_table_caps_samples_but_counts_all_differences():
         'mysql': {'id': 1, 'value': {'bytes': 'bXlzcWw='}},
         'clickhouse': {'id': 1, 'value': {'bytes': 'Y2xpY2tob3VzZQ=='}},
     }
+
+
+def test_online_repair_reinserts_only_current_source_rows_at_reserved_version():
+    repairer = _repairer(
+        source_records=[(1, 'same'), (2, 'source value'), (4, 'only in mysql')],
+        clickhouse_records=[(1, 'same'), (2, 'clickhouse value'), (3, 'only in clickhouse')],
+        batch_size=10,
+        repair_batch_size=10,
+    )
+
+    report = repairer.audit_table('orders')
+    repairer._flush_repairs('orders')
+
+    assert report.differences == 3
+    assert repairer.repaired_rows == 2
+    assert repairer.clickhouse_api.insert_calls == [(
+        'orders_replica',
+        [(2, 'source value'), (4, 'only in mysql')],
+        repairer.clickhouse_api.structure,
+        [43, 43],
+    )]
 
 
 def test_audit_table_reports_unsupported_order_by_without_reading_rows():

@@ -14,7 +14,7 @@ from .binlog_replicator import BinlogReplicator
 from .db_optimizer import DbOptimizer
 from .monitoring import Monitoring
 from .runner import Runner
-from .auditor import ConsistencyAuditor, JsonlAuditWriter
+from .auditor import ConsistencyAuditor, JsonlAuditWriter, OnlineRepairer
 
 
 def set_logging_config(tags, log_file=None, log_level_str=None):
@@ -174,6 +174,34 @@ def run_audit(args, config: Settings):
             writer.close()
 
 
+def run_repair(args, config: Settings):
+    if not args.db:
+        raise Exception('need to pass --db argument')
+    set_logging_config(f'repair {args.db}', log_level_str=config.log_level)
+    writer = JsonlAuditWriter(args.audit_output)
+    repairer = None
+    try:
+        repairer = OnlineRepairer(
+            config=config,
+            database=args.db,
+            target_database=args.target_db,
+            table=args.table,
+            batch_size=args.audit_batch_size,
+            repair_batch_size=args.repair_batch_size,
+            max_differences=args.audit_max_differences,
+            include_values=args.audit_include_values,
+            event_writer=writer,
+        )
+        repairer.run()
+        logging.info('repaired %s current source rows', repairer.repaired_rows)
+    finally:
+        try:
+            if repairer is not None:
+                repairer.close()
+        finally:
+            writer.close()
+
+
 def main():
     # Get version information
     try:
@@ -188,7 +216,7 @@ def main():
     parser.add_argument(
         "mode", help="run mode",
         type=str,
-        choices=["run_all", "binlog_replicator", "db_replicator", "monitoring", "db_optimizer", "audit"],
+        choices=["run_all", "binlog_replicator", "db_replicator", "monitoring", "db_optimizer", "audit", "repair"],
         nargs="?"
     )
     parser.add_argument("--config", help="config file path", default='config.yaml', type=str)
@@ -235,6 +263,10 @@ def main():
         '--audit-include-values', action='store_true',
         help='Include source and ClickHouse values in mismatch samples (audit mode only)',
     )
+    parser.add_argument(
+        '--repair-batch-size', type=int, default=1000,
+        help='Rows per ClickHouse repair insert (repair mode only)',
+    )
     args = parser.parse_args()
 
     # If no mode is provided, show help
@@ -256,6 +288,8 @@ def main():
         run_all(args, config)
     if args.mode == 'audit':
         run_audit(args, config)
+    if args.mode == 'repair':
+        run_repair(args, config)
 
 
 if __name__ == '__main__':

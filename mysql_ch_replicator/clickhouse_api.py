@@ -356,11 +356,26 @@ class ClickhouseApi:
             logger.debug(f'create table query: {query}')
             self.execute_command(query)
 
-    def insert(self, table_name, records, table_structure: TableStructure = None):
-        current_version = self.get_last_used_version(table_name) + 1
+    def insert(self, table_name, records, table_structure: TableStructure = None, record_versions=None):
+        """Insert records, optionally with caller-selected ReplacingMergeTree versions.
+
+        Realtime replication normally lets this method allocate sequential versions.  A
+        repair can instead use the one unused version immediately after the current
+        table maximum; this leaves the realtime writer's next allocated version above
+        the repair rows without changing its in-memory state.
+        """
+        auto_versions = record_versions is None
+        if record_versions is not None:
+            if len(record_versions) != len(records):
+                raise ValueError('record_versions must have one entry for every record')
+            if any(not isinstance(version, int) or version < 0 for version in record_versions):
+                raise ValueError('record_versions must contain non-negative integers')
+        else:
+            current_version = self.get_last_used_version(table_name) + 1
+            record_versions = range(current_version, current_version + len(records))
 
         records_to_insert = []
-        for record in records:
+        for record, record_version in zip(records, record_versions):
             new_record = []
             for i, e in enumerate(record):
                 if isinstance(e, datetime.date) and not isinstance(e, datetime.datetime):
@@ -387,8 +402,7 @@ class ClickhouseApi:
                 new_record.append(e)
             record = new_record
 
-            records_to_insert.append(tuple(record) + (current_version,))
-            current_version += 1
+            records_to_insert.append(tuple(record) + (record_version,))
 
         # in cluster mode we want to insert data to distributed so that its replicated among other shards & replicas
         if self.clickhouse_settings.cluster:
@@ -419,7 +433,13 @@ class ClickhouseApi:
             records=len(records_to_insert),
         )
 
-        self.set_last_used_version(table_name, current_version)
+        if records_to_insert:
+            # Keep the historical allocation behaviour: automatic inserts leave one
+            # unused version between batches.  Explicit repair versions must not move
+            # this counter, because the running realtime process owns it.
+            if not auto_versions:
+                return
+            self.set_last_used_version(table_name, current_version + len(records))
 
     def erase(self, table_name, field_name, field_values):
         field_name = ','.join(field_name)

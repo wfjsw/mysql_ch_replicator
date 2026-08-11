@@ -500,3 +500,79 @@ class ConsistencyAuditor:
         """Close the read-only audit connections without touching replication state."""
         self.mysql_api.close()
         self.clickhouse_api.client.close()
+
+
+class OnlineRepairer(ConsistencyAuditor):
+    """Repair stale current rows without stopping realtime replication.
+
+    Ordinary inserts leave one version unused between batches.  The value immediately
+    after ``MAX(_version)`` is therefore available for a one-time repair: it wins over
+    malformed historical rows, while the running replicator's next normal batch is
+    higher.  This never writes MySQL or the db-replicator state file.
+
+    It is an online converging repair, not a point-in-time snapshot. Normal realtime
+    replication resolves a concurrent source write; run another pass if an old queued
+    event was still in flight during the scan.
+    """
+
+    def __init__(self, *args, repair_batch_size=1000, **kwargs):
+        super().__init__(*args, **kwargs)
+        if repair_batch_size <= 0:
+            raise ValueError('repair_batch_size must be positive')
+        self.repair_batch_size = repair_batch_size
+        self._repair_structures = {}
+        self._repair_records = {}
+        self._repair_versions = {}
+        self.repaired_rows = 0
+
+    def _get_structures(self, table_name):
+        structures = super()._get_structures(table_name)
+        _, clickhouse_structure, target_table_name = structures
+        max_version = self.clickhouse_api.get_max_record_version(target_table_name)
+        if max_version is None:
+            max_version = self.clickhouse_api.version_initial_value
+        self._repair_structures[table_name] = (target_table_name, clickhouse_structure)
+        self._repair_records.setdefault(table_name, [])
+        self._repair_versions[table_name] = int(max_version) + 1
+        return structures
+
+    def _flush_repairs(self, table_name):
+        records = self._repair_records.get(table_name, [])
+        if not records:
+            return
+        target_table_name, clickhouse_structure = self._repair_structures[table_name]
+        repair_version = self._repair_versions[table_name]
+        self.clickhouse_api.insert(
+            target_table_name,
+            records,
+            table_structure=clickhouse_structure,
+            record_versions=[repair_version] * len(records),
+        )
+        self.repaired_rows += len(records)
+        self._repair_records[table_name] = []
+
+    def _record_difference(
+            self, report, kind, key, field_names, field_types, source_record=None, clickhouse_record=None,
+    ):
+        super()._record_difference(
+            report, kind, key, field_names, field_types, source_record, clickhouse_record,
+        )
+        # Target-only rows may be valid deletes still propagating.  Only insert the
+        # authoritative current source row for missing/different target rows.
+        if kind not in ('missing_in_clickhouse', 'different'):
+            return
+        records = self._repair_records[report.table]
+        records.append(source_record)
+        if len(records) >= self.repair_batch_size:
+            self._flush_repairs(report.table)
+
+    def run(self):
+        try:
+            report = super().run()
+            for table_name in list(self._repair_records):
+                self._flush_repairs(table_name)
+            return report
+        finally:
+            # Do not discard a partial batch after a later table reports an error.
+            for table_name in list(self._repair_records):
+                self._flush_repairs(table_name)
