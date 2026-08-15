@@ -1,4 +1,6 @@
 import datetime
+import os
+from types import SimpleNamespace
 
 from mysql_ch_replicator.db_replicator_realtime import DbReplicatorRealtime
 from mysql_ch_replicator.table_structure import TableField, TableStructure
@@ -8,6 +10,33 @@ def _structure(fields, primary_keys):
     structure = TableStructure(fields=fields, primary_keys=primary_keys)
     structure.preprocess()
     return structure
+
+
+def test_realtime_preserves_only_unread_local_binlog_files(tmp_path):
+    database_dir = tmp_path / 'seat'
+    database_dir.mkdir()
+    for file_num in (1, 2, 3):
+        path = database_dir / f'{file_num}.bin'
+        path.write_bytes(b'event')
+        os.utime(path, (1, 1))
+
+    realtime = DbReplicatorRealtime.__new__(DbReplicatorRealtime)
+    realtime.last_binlog_touch_time = 0
+    realtime.replicator = SimpleNamespace(
+        database='seat',
+        config=SimpleNamespace(
+            binlog_replicator=SimpleNamespace(data_dir=str(tmp_path)),
+        ),
+        data_reader=SimpleNamespace(
+            current_file_reader=SimpleNamespace(file_num=2),
+        ),
+    )
+
+    realtime.preserve_unread_binlog_files_if_required()
+
+    assert os.path.getmtime(database_dir / '1.bin') == 1
+    assert os.path.getmtime(database_dir / '2.bin') > 1
+    assert os.path.getmtime(database_dir / '3.bin') > 1
 
 
 def test_record_id_quotes_clickhouse_enum_primary_key_values():

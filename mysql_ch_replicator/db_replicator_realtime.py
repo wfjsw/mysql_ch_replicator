@@ -6,7 +6,7 @@ from collections import defaultdict
 
 from .binlog_replicator import LogEvent, EventType
 from .table_structure import TableStructure
-from .utils import GracefulKiller, touch_all_files, format_floats
+from .utils import GracefulKiller, format_floats
 from .converter import strip_sql_comments
 from .common import Status
 
@@ -32,7 +32,43 @@ class DbReplicatorRealtime:
         self.last_dump_stats_process_time = 0
         self.last_insert_upload_time = 0
         self.last_delete_upload_time = 0
+        self.last_binlog_touch_time = 0
         self.start_time = time.time()
+
+    def preserve_unread_binlog_files_if_required(self):
+        """Prevent producer retention from deleting events this sink has not read.
+
+        The producer's retention job works from file mtimes.  Refresh only the
+        current reader file and newer files: older files have already been consumed
+        and can still age out normally.  Without this, a slow realtime consumer can
+        permanently lose INSERT/UPDATE events when the retention period elapses.
+        """
+        current_time = time.time()
+        if current_time - self.last_binlog_touch_time < self.BINLOG_TOUCH_INTERVAL:
+            return
+
+        file_reader = self.replicator.data_reader.current_file_reader
+        if file_reader is None:
+            return
+
+        binlog_directory = os.path.join(
+            self.replicator.config.binlog_replicator.data_dir,
+            self.replicator.database,
+        )
+        if not os.path.isdir(binlog_directory):
+            return
+
+        first_unread_file = file_reader.file_num
+        for entry in os.scandir(binlog_directory):
+            if not entry.is_file() or not entry.name.endswith('.bin'):
+                continue
+            try:
+                file_num = int(entry.name[:-4])
+            except ValueError:
+                continue
+            if file_num >= first_unread_file:
+                os.utime(entry.path, None)
+        self.last_binlog_touch_time = current_time
 
     def run_realtime_replication(self):
         if self.replicator.initial_only:
@@ -53,6 +89,7 @@ class DbReplicatorRealtime:
         killer = GracefulKiller()
 
         while not killer.kill_now:
+            self.preserve_unread_binlog_files_if_required()
             if self.replicator.config.auto_restart_interval:
                 curr_time = time.time()
                 if curr_time - self.start_time >= self.replicator.config.auto_restart_interval:
