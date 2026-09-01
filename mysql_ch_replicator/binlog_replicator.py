@@ -366,7 +366,16 @@ class BinlogReplicator:
 
         log_file, log_pos = None, None
         if self.state.prev_last_seen_transaction:
-            log_file, log_pos = self.state.prev_last_seen_transaction
+            # A row event can depend on a TABLE_MAP event earlier in the same
+            # statement.  The persisted position is an arbitrary event position,
+            # so resuming there can leave the stream without the table map and
+            # silently discard the remainder of a large row batch.  Start at the
+            # beginning of the checkpoint's file, rebuild the table map, and
+            # suppress events until the checkpoint is reached.
+            log_file, _ = self.state.prev_last_seen_transaction
+            log_pos = 4
+        self.resume_transaction_id = self.state.prev_last_seen_transaction
+        self.resume_transaction_seen = self.resume_transaction_id is None
 
         self.stream = BinLogStreamReader(
             connection_settings=mysql_settings,
@@ -452,14 +461,25 @@ class BinlogReplicator:
                 for event in self.stream:
                     last_read_count += 1
                     total_processed_events += 1
-                    transaction_id = (self.stream.log_file, self.stream.log_pos)
-                    last_transaction_id = transaction_id
+                    event_transaction_id = (self.stream.log_file, self.stream.log_pos)
 
+                    logger.debug(f'received event {type(event)}, {event_transaction_id}')
+
+                    if not self.resume_transaction_seen:
+                        if event_transaction_id == self.resume_transaction_id:
+                            self.resume_transaction_seen = True
+                            logger.debug(
+                                f'resumed binlog processing after checkpoint {self.resume_transaction_id}'
+                            )
+                        continue
+
+                    transaction_id = event_transaction_id
+                    last_transaction_id = transaction_id
                     self.update_state_if_required(transaction_id)
 
-                    logger.debug(f'received event {type(event)}, {transaction_id}')
-
-                    if type(event) not in (DeleteRowsEvent, UpdateRowsEvent, WriteRowsEvent, QueryEvent):
+                    if not isinstance(
+                        event, (DeleteRowsEvent, UpdateRowsEvent, WriteRowsEvent, QueryEvent)
+                    ):
                         continue
 
                     log_event = LogEvent()
@@ -536,7 +556,8 @@ class BinlogReplicator:
                     if last_read_count > 1000:
                         break
 
-                self.update_state_if_required(last_transaction_id)
+                if last_transaction_id is not None:
+                    self.update_state_if_required(last_transaction_id)
                 self.clear_old_binlog_if_required()
                 #print("last read count", last_read_count)
                 if last_read_count < 50:
