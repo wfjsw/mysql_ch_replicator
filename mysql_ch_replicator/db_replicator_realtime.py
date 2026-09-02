@@ -478,12 +478,18 @@ class DbReplicatorRealtime:
                 target_table_name = self.replicator.get_target_table_name(table_name)
                 if self.replicator.config.debug_log_level:
                     logger.debug(f'erasing from {target_table_name}, primary key: {primary_key_names}, values: {keys_to_remove}')
-                self.replicator.clickhouse_api.erase(
+                erased = self.replicator.clickhouse_api.erase(
                     table_name=target_table_name,
                     field_name=primary_key_names,
                     field_values=keys_to_remove,
+                    defer_on_backpressure=True,
                 )
-                self.records_to_delete[table_name].clear()
+                if erased:
+                    self.records_to_delete[table_name].clear()
+                else:
+                    # ClickHouse is applying too many mutations right now;
+                    # keep the keys queued and let a later flush retry them.
+                    continue
             self.last_delete_upload_time = time.time()
 
         if not self.has_pending_records():

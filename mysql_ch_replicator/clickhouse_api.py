@@ -242,21 +242,33 @@ class ClickhouseApi:
             return 0
         return int(result.result_rows[0][0])
 
-    def _wait_for_mutation_backlog(self, table_name):
+    def _wait_for_mutation_backlog(self, table_name, defer=False):
         if self.max_unfinished_mutations_to_wait == 0:
-            return
+            return True
 
-        while True:
-            if GracefulKiller.kill_now:
-                raise ClickhouseApi.ShutdownRequested()
-            unfinished_mutations = self._get_unfinished_mutations_count(table_name)
-            if unfinished_mutations < self.max_unfinished_mutations_to_wait:
-                return
+        if not defer:
+            while True:
+                if GracefulKiller.kill_now:
+                    raise ClickhouseApi.ShutdownRequested()
+                unfinished_mutations = self._get_unfinished_mutations_count(table_name)
+                if unfinished_mutations < self.max_unfinished_mutations_to_wait:
+                    return True
+                logger.warning(f'waiting for unfinished ClickHouse mutations on {self.database}.{table_name}: {unfinished_mutations} >= {self.max_unfinished_mutations_to_wait}')
+                time.sleep(self.mutation_backpressure_sleep)
+        if GracefulKiller.kill_now:
+            raise ClickhouseApi.ShutdownRequested()
+        unfinished_mutations = self._get_unfinished_mutations_count(table_name)
+        if unfinished_mutations >= self.max_unfinished_mutations_to_wait:
+            # Do not block the single realtime event loop indefinitely.  The
+            # caller keeps the delete batch queued and retries it on a later
+            # flush, while inserts and the stats heartbeat continue.
             logger.warning(
-                f'waiting for unfinished ClickHouse mutations on {self.database}.{table_name}: '
-                f'{unfinished_mutations} >= {self.max_unfinished_mutations_to_wait}'
+                f'deferring ClickHouse delete on {self.database}.{table_name}: '
+                f'{unfinished_mutations} unfinished mutations >= '
+                f'{self.max_unfinished_mutations_to_wait}'
             )
-            time.sleep(self.mutation_backpressure_sleep)
+            return False
+        return True
 
     def recreate_database(self):
         self.drop_database(self.database)
@@ -441,7 +453,7 @@ class ClickhouseApi:
                 return
             self.set_last_used_version(table_name, current_version + len(records))
 
-    def erase(self, table_name, field_name, field_values):
+    def erase(self, table_name, field_name, field_values, defer_on_backpressure=False):
         field_name = ','.join(field_name)
         
         # Batch large deletions to avoid ClickHouse max query size limit
@@ -466,7 +478,11 @@ class ClickhouseApi:
             while True:
                 if GracefulKiller.kill_now:
                     raise ClickhouseApi.ShutdownRequested()
-                self._wait_for_mutation_backlog(table_name)
+                if not self._wait_for_mutation_backlog(table_name, defer=defer_on_backpressure):
+                    if defer_on_backpressure:
+                        return False
+                    time.sleep(self.mutation_backpressure_sleep)
+                    continue
                 t1 = time.time()
                 try:
                     self.execute_command(query)
@@ -477,11 +493,9 @@ class ClickhouseApi:
                     if not self._is_retryable_delete_error(e):
                         raise
                     logger.warning(
-                        f'ClickHouse delete mutation is blocked for {self.database}.{table_name}: {e}; '
-                        f'waiting {self.mutation_backpressure_sleep}s before retrying delete mutation'
+                        f'deferring ClickHouse delete for {self.database}.{table_name}: {e}'
                     )
-                    time.sleep(self.mutation_backpressure_sleep)
-                    continue
+                    return False
                 t2 = time.time()
                 total_duration += (t2 - t1)
                 break
@@ -492,6 +506,7 @@ class ClickhouseApi:
             is_insert=False,
             records=total_records,
         )
+        return True
 
     def drop_database(self, db_name):
         on_cluster = self.get_on_cluster_clause()

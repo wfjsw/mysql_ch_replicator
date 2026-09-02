@@ -208,7 +208,21 @@ class DataReader:
             logger.info(f'set position to the first file {file_name}')
             return
 
-        matching_file_num = self.get_file_with_transaction(existing_file_nums, transaction_id)
+        # Select the file by its first transaction, then scan that file once.
+        # The previous implementation called file_has_transaction() here and
+        # then scanned the same file again to position the reader.  Large
+        # serialized files made every scheduled process restart spend hours in
+        # recovery before the realtime loop could emit stats.
+        matching_file_num = existing_file_nums[-1]
+        previous_file_num = None
+        for file_num in existing_file_nums:
+            first_transaction = self.get_first_transaction_in_file(file_num)
+            if first_transaction > transaction_id:
+                matching_file_num = previous_file_num
+                break
+            previous_file_num = file_num
+        if matching_file_num is None:
+            matching_file_num = existing_file_nums[0]
 
         file_name = get_file_name_by_num(self.data_dir, self.db_name, matching_file_num)
         logger.info(f'set position to {file_name}')
@@ -471,7 +485,17 @@ class BinlogReplicator:
                             logger.debug(
                                 f'resumed binlog processing after checkpoint {self.resume_transaction_id}'
                             )
-                        continue
+                        elif event_transaction_id > self.resume_transaction_id:
+                            # The checkpoint may have been removed by binlog
+                            # retention.  Do not discard the stream forever;
+                            # resume from the first event after it.
+                            self.resume_transaction_seen = True
+                            logger.warning(
+                                f'checkpoint {self.resume_transaction_id} was not found; '
+                                f'resuming at {event_transaction_id}'
+                            )
+                        else:
+                            continue
 
                     transaction_id = event_transaction_id
                     last_transaction_id = transaction_id
