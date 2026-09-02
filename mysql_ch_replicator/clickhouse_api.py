@@ -492,10 +492,13 @@ class ClickhouseApi:
                 ) as e:
                     if not self._is_retryable_delete_error(e):
                         raise
-                    logger.warning(
-                        f'deferring ClickHouse delete for {self.database}.{table_name}: {e}'
-                    )
-                    return False
+                    if defer_on_backpressure:
+                        logger.warning(
+                            f'deferring ClickHouse delete for {self.database}.{table_name}: {e}'
+                        )
+                        return False
+                    time.sleep(self.mutation_backpressure_sleep)
+                    continue
                 t2 = time.time()
                 total_duration += (t2 - t1)
                 break

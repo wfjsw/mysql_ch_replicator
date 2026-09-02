@@ -33,6 +33,7 @@ class DbReplicatorRealtime:
         self.last_insert_upload_time = 0
         self.last_delete_upload_time = 0
         self.last_binlog_touch_time = 0
+        self.last_resume_skip_log_time = 0
         self.start_time = time.time()
 
     def preserve_unread_binlog_files_if_required(self):
@@ -119,6 +120,13 @@ class DbReplicatorRealtime:
     def handle_event(self, event: LogEvent):
         if self.replicator.state.last_processed_transaction_non_uploaded is not None:
             if event.transaction_id <= self.replicator.state.last_processed_transaction_non_uploaded:
+                now = time.time()
+                if now - self.last_resume_skip_log_time >= self.STATS_DUMP_INTERVAL:
+                    self.last_resume_skip_log_time = now
+                    logger.info(
+                        f'replaying local binlog while resuming; skipped events through '
+                        f'{self.replicator.state.last_processed_transaction_non_uploaded}'
+                    )
                 return
 
         logger.debug(f'processing event {event.transaction_id}, {event.event_type}, {event.table_name}')

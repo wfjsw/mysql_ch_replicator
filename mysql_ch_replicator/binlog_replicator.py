@@ -227,17 +227,16 @@ class DataReader:
         file_name = get_file_name_by_num(self.data_dir, self.db_name, matching_file_num)
         logger.info(f'set position to {file_name}')
 
+        # Start at the beginning of the selected file.  The realtime handler
+        # already suppresses events at or before its persisted checkpoint.
+        # Avoid scanning a potentially multi-gigabyte pickle stream here,
+        # which otherwise prevents the realtime loop (and its stats heartbeat)
+        # from starting after an automatic restart.
         self.current_file_reader = FileReader(file_name)
-        while True:
-            event = self.current_file_reader.read_next_event()
-            if event is None:
-                break
-            if event.transaction_id == transaction_id:
-                logger.info(f'found transaction {transaction_id} inside {file_name}')
-                return
-            if event.transaction_id > transaction_id:
-                break
-        raise Exception(f'transaction {transaction_id} not found in {file_name}')
+        logger.info(
+            f'resuming from start of {file_name}; events through {transaction_id} '
+            'will be skipped by the realtime checkpoint'
+        )
 
     def read_next_event(self) -> LogEvent:
         if self.current_file_reader is None:
