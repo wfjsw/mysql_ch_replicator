@@ -213,16 +213,18 @@ class DataReader:
         # then scanned the same file again to position the reader.  Large
         # serialized files made every scheduled process restart spend hours in
         # recovery before the realtime loop could emit stats.
-        matching_file_num = existing_file_nums[-1]
-        previous_file_num = None
-        for file_num in existing_file_nums:
-            first_transaction = self.get_first_transaction_in_file(file_num)
-            if first_transaction > transaction_id:
-                matching_file_num = previous_file_num
-                break
-            previous_file_num = file_num
-        if matching_file_num is None:
-            matching_file_num = existing_file_nums[0]
+        # File numbers and transaction ids are monotonic.  Use binary search
+        # so recovery remains quick even when retention leaves tens of
+        # thousands of local files.
+        low, high = 0, len(existing_file_nums)
+        while low < high:
+            mid = (low + high) // 2
+            first_transaction = self.get_first_transaction_in_file(existing_file_nums[mid])
+            if first_transaction <= transaction_id:
+                low = mid + 1
+            else:
+                high = mid
+        matching_file_num = existing_file_nums[max(0, low - 1)]
 
         file_name = get_file_name_by_num(self.data_dir, self.db_name, matching_file_num)
         logger.info(f'set position to {file_name}')
