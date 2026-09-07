@@ -525,12 +525,16 @@ class OnlineRepairer(ConsistencyAuditor):
     event was still in flight during the scan.
     """
 
-    def __init__(self, *args, repair_batch_size=1000, delete_missing_in_mysql=False, **kwargs):
+    def __init__(self, *args, repair_batch_size=1000, delete_missing_in_mysql=False,
+                 repair_progress_interval=30, **kwargs):
         super().__init__(*args, **kwargs)
         if repair_batch_size <= 0:
             raise ValueError('repair_batch_size must be positive')
         self.repair_batch_size = repair_batch_size
         self.delete_missing_in_mysql = delete_missing_in_mysql
+        if repair_progress_interval <= 0:
+            raise ValueError('repair_progress_interval must be positive')
+        self.repair_progress_interval = repair_progress_interval
         self._repair_structures = {}
         self._repair_records = {}
         self._delete_keys = {}
@@ -589,6 +593,15 @@ class OnlineRepairer(ConsistencyAuditor):
         super()._record_difference(
             report, kind, key, field_names, field_types, source_record, clickhouse_record,
         )
+        now = datetime.datetime.now(datetime.timezone.utc)
+        last = getattr(self, '_progress_logged_at', None)
+        if last is None or (now - last).total_seconds() >= self.repair_progress_interval:
+            self._progress_logged_at = now
+            scanned = max(report.source_rows, report.clickhouse_rows)
+            logger.info(
+                'repair progress for %s.%s: approximately %d rows scanned, %d differences, %d repaired, %d deleted',
+                self.database, report.table, scanned, report.differences, self.repaired_rows, self.deleted_rows,
+            )
         # Target-only rows may be valid deletes still propagating.  Delete them only
         # when the operator has explicitly asserted this is safe for the table.
         if kind == 'missing_in_mysql':
