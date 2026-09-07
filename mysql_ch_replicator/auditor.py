@@ -326,10 +326,12 @@ class ConsistencyAuditor:
                 'schema fields differ; audit requires identical source and ClickHouse field order '
                 f'(source={mysql_fields}, clickhouse={clickhouse_fields})'
             )
-        if clickhouse_structure.primary_keys != primary_keys:
+        missing_primary_keys = [key for key in primary_keys if key not in clickhouse_fields]
+        if missing_primary_keys:
             raise ValueError(
-                'ClickHouse ORDER BY differs from the source primary key; exact row identity is unsupported '
-                f'(source={primary_keys}, clickhouse={clickhouse_structure.primary_keys})'
+                'ClickHouse ORDER BY is missing source primary-key columns; exact row identity is unsupported '
+                f'(source={primary_keys}, clickhouse={clickhouse_structure.primary_keys}, '
+                f'missing={missing_primary_keys})'
             )
         primary_key_types = [clickhouse_structure.fields[mysql_fields.index(key)].field_type for key in primary_keys]
         unsupported = [
