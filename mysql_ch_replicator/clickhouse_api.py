@@ -580,6 +580,28 @@ class ClickhouseApi:
         query += f' ORDER BY {keys} LIMIT {int(limit)}'
         return [tuple(row) for row in self.client.query(query, parameters=parameters).result_rows]
 
+    def get_records_by_keys(self, table_name, field_names, primary_keys, primary_key_types, key_values):
+        """Read the FINAL rows whose primary key exactly matches one of ``key_values``."""
+        if not primary_keys:
+            raise ValueError('primary_keys must not be empty')
+        if len(primary_keys) != len(primary_key_types):
+            raise ValueError('primary_keys and primary_key_types must have equal length')
+        if not key_values:
+            return []
+        fields = ', '.join(self._audit_quote_identifier(field) for field in field_names)
+        keys = ', '.join(self._audit_quote_identifier(key) for key in primary_keys)
+        database = self._audit_quote_identifier(self.database)
+        table = self._audit_quote_identifier(table_name)
+        key_types = [self._audit_unwrap_type(field_type) for field_type in primary_key_types]
+        if len(primary_keys) == 1:
+            condition = f'{keys} IN {{audit_keys:Array({key_types[0]})}}'
+            values = [key[0] for key in key_values]
+        else:
+            condition = f'({keys}) IN {{audit_keys:Array(Tuple({", ".join(key_types)}))}}'
+            values = [tuple(key) for key in key_values]
+        query = f'SELECT {fields} FROM {database}.{table} FINAL WHERE {condition}'
+        return [tuple(row) for row in self.client.query(query, parameters={'audit_keys': values}).result_rows]
+
     def query(self, query: str):
         return self.client.query(query)
 

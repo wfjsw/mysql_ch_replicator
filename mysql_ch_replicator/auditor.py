@@ -231,6 +231,10 @@ class ConsistencyAuditor:
             for idx, field_type in zip(key_ids, key_types)
         )
 
+    @classmethod
+    def _hashable_key(cls, record, key_ids, key_types):
+        return json.dumps(cls._key(record, key_ids, key_types), sort_keys=True, allow_nan=False)
+
     @staticmethod
     def _sortable_value(value, field_type):
         """Normalize driver-specific key values while preserving key ordering."""
@@ -336,16 +340,35 @@ class ConsistencyAuditor:
         primary_key_types = [clickhouse_structure.fields[mysql_fields.index(key)].field_type for key in primary_keys]
         unsupported = [
             field_type for field_type in primary_key_types
-            if not self._unwrap_clickhouse_type(field_type).lower().startswith(
-                ('int', 'uint', 'float', 'decimal', 'bool')
-            )
+            if not self._is_numeric_key_type(field_type) and not self._is_lookup_key_type(field_type)
         ]
         if unsupported:
             raise ValueError(
-                'audit does not support non-numeric primary keys because MariaDB and ClickHouse can order them '
-                f'differently (types={unsupported})'
+                f'audit supports only numeric, String, Date and DateTime primary keys (types={unsupported})'
             )
         return mysql_structure, clickhouse_structure, target_table_name
+
+    @classmethod
+    def _is_numeric_key_type(cls, field_type):
+        return cls._unwrap_clickhouse_type(field_type).lower().startswith(('int', 'uint', 'float', 'decimal', 'bool'))
+
+    @classmethod
+    def _is_lookup_key_type(cls, field_type):
+        """Key types MariaDB may order differently: collation for strings, wall time for DATETIME."""
+        field_type = cls._unwrap_clickhouse_type(field_type).lower()
+        return field_type in ('string', 'date', 'date32') or field_type.startswith('datetime')
+
+    @staticmethod
+    def _bind_key(record, key_ids):
+        """Return key values that bind to the same instant regardless of the host timezone."""
+        return tuple(
+            # MySQLApi leaves datetimes naive only when mysql_timezone is UTC, and
+            # clickhouse-connect returns timezone-less DateTime columns as naive UTC.
+            record[idx].replace(tzinfo=datetime.timezone.utc)
+            if isinstance(record[idx], datetime.datetime) and record[idx].tzinfo is None
+            else record[idx]
+            for idx in key_ids
+        )
 
     def audit_table(self, table_name):
         target_table_name = self.config.get_target_table_name(self.database, table_name)
@@ -358,6 +381,13 @@ class ConsistencyAuditor:
             primary_keys = mysql_structure.primary_keys
             key_ids = mysql_structure.primary_key_ids
             key_types = [field_types[field_names.index(key)] for key in primary_keys]
+
+            if any(self._is_lookup_key_type(field_type) for field_type in key_types):
+                self._audit_by_key_lookup(
+                    report, table_name, target_table_name, mysql_structure, clickhouse_structure,
+                    field_names, field_types, primary_keys, key_ids, key_types,
+                )
+                return report
 
             source_after = None
             clickhouse_after = None
@@ -451,6 +481,70 @@ class ConsistencyAuditor:
             logger.exception('audit failed for %s.%s', self.database, table_name)
             report.error = str(exc)
         return report
+
+    def _audit_by_key_lookup(
+            self, report, table_name, target_table_name, mysql_structure, clickhouse_structure,
+            field_names, field_types, primary_keys, key_ids, key_types,
+    ):
+        """Compare tables whose keys MariaDB and ClickHouse order differently.
+
+        MariaDB orders strings by collation and DATETIME by wall-clock time, while
+        ClickHouse orders String bytes and DateTime instants, so the two scans cannot
+        be merged.  Each side is instead scanned in its own index order and every
+        page is looked up by key on the other side.
+        """
+        source_after = None
+        while True:
+            raw_records = self.mysql_api.get_records_after(table_name, primary_keys, self.batch_size, source_after)
+            if not raw_records:
+                break
+            source_after = tuple(raw_records[-1][idx] for idx in key_ids)
+            source_records = self.converter.convert_records(raw_records, mysql_structure, clickhouse_structure)
+            report.source_rows += len(source_records)
+            clickhouse_records = self.clickhouse_api.get_records_by_keys(
+                target_table_name, field_names, primary_keys, key_types,
+                [self._bind_key(record, key_ids) for record in source_records],
+            )
+            clickhouse_by_key = {
+                self._hashable_key(record, key_ids, key_types): record for record in clickhouse_records
+            }
+            for source_record in source_records:
+                key = self._key(source_record, key_ids, key_types)
+                clickhouse_record = clickhouse_by_key.get(self._hashable_key(source_record, key_ids, key_types))
+                if clickhouse_record is None:
+                    self._record_difference(
+                        report, 'missing_in_clickhouse', key, field_names, field_types, source_record=source_record,
+                    )
+                elif self._canonical_record(source_record, field_types) != self._canonical_record(clickhouse_record, field_types):
+                    self._record_difference(
+                        report, 'different', key, field_names, field_types,
+                        source_record=source_record, clickhouse_record=clickhouse_record,
+                    )
+
+        clickhouse_after = None
+        while True:
+            clickhouse_records = self.clickhouse_api.get_records_after(
+                target_table_name, field_names, primary_keys, key_types, self.batch_size, clickhouse_after,
+            )
+            if not clickhouse_records:
+                break
+            clickhouse_after = self._bind_key(clickhouse_records[-1], key_ids)
+            report.clickhouse_rows += len(clickhouse_records)
+            raw_records = self.mysql_api.get_records_by_keys(
+                table_name, primary_keys,
+                [self._bind_key(record, key_ids) for record in clickhouse_records],
+            )
+            # A collation match (e.g. 'ABC' for 'abc') is not the same row.
+            source_keys = {
+                self._hashable_key(record, key_ids, key_types)
+                for record in self.converter.convert_records(raw_records, mysql_structure, clickhouse_structure)
+            }
+            for clickhouse_record in clickhouse_records:
+                if self._hashable_key(clickhouse_record, key_ids, key_types) not in source_keys:
+                    key = self._key(clickhouse_record, key_ids, key_types)
+                    self._record_difference(
+                        report, 'missing_in_mysql', key, field_names, field_types, clickhouse_record=clickhouse_record,
+                    )
 
     def run(self):
         started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -552,11 +646,35 @@ class OnlineRepairer(ConsistencyAuditor):
         self._repair_structures[table_name] = (target_table_name, clickhouse_structure)
         self._repair_records.setdefault(table_name, [])
         self._delete_keys.setdefault(table_name, [])
-        # The auditor only supports numeric keys, so their canonical values can be
-        # safely rendered as the tuple literals expected by ClickHouseApi.erase().
         self._repair_primary_keys[table_name] = list(mysql_structure.primary_keys)
         self._repair_versions[table_name] = int(max_version) + 1
         return structures
+
+    @staticmethod
+    def _clickhouse_literal(value):
+        if value is None:
+            return 'NULL'
+        if isinstance(value, bool):
+            return 'true' if value else 'false'
+        if isinstance(value, (int, float)):
+            return repr(value)
+        if isinstance(value, Decimal):
+            return format(value, 'f')
+        if isinstance(value, datetime.datetime):
+            if value.tzinfo is not None:
+                value = value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            return f"toDateTime64('{value.isoformat(sep=' ', timespec='microseconds')}', 6, 'UTC')"
+        if isinstance(value, datetime.date):
+            return f"'{value.isoformat()}'"
+        if isinstance(value, str):
+            value = value.encode('utf-8', errors='surrogateescape')
+        if isinstance(value, (bytes, bytearray)):
+            escaped = ''.join(
+                chr(byte) if 0x20 <= byte < 0x7f and byte not in (0x27, 0x5c) else f'\\x{byte:02x}'
+                for byte in value
+            )
+            return f"'{escaped}'"
+        raise ValueError(f'unsupported primary key value for delete: {value!r}')
 
     def _flush_repairs(self, table_name):
         records = self._repair_records.get(table_name, [])
@@ -578,11 +696,10 @@ class OnlineRepairer(ConsistencyAuditor):
         if not keys:
             return
         target_table_name, _ = self._repair_structures[table_name]
-        field_values = [','.join(map(str, key)) for key in keys]
         self.clickhouse_api.erase(
             target_table_name,
             self._repair_primary_keys[table_name],
-            field_values,
+            keys,
         )
         self.deleted_rows += len(keys)
         self._delete_keys[table_name] = []
@@ -607,7 +724,10 @@ class OnlineRepairer(ConsistencyAuditor):
         if kind == 'missing_in_mysql':
             if self.delete_missing_in_mysql:
                 keys = self._delete_keys[report.table]
-                keys.append(key)
+                keys.append(','.join(
+                    self._clickhouse_literal(clickhouse_record[field_names.index(name)])
+                    for name in self._repair_primary_keys[report.table]
+                ))
                 if len(keys) >= self.repair_batch_size:
                     self._flush_deletes(report.table)
             return

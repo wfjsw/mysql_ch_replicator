@@ -1,4 +1,5 @@
 import datetime
+import itertools
 import time
 import zoneinfo
 
@@ -126,8 +127,54 @@ class MySQLApi:
         query += f' ORDER BY {quoted_keys} LIMIT %s'
         params.append(limit)
         self.cursor.execute(query, tuple(params))
-        records = self.cursor.fetchall()
+        return self._attach_timezone(self.cursor.fetchall())
 
+    def get_records_by_keys(self, table_name, primary_keys, key_values):
+        """Read the rows whose primary key matches one of ``key_values``.
+
+        Matching uses the column collation, so a case-insensitive key can return a
+        row whose stored key differs from the requested bytes.
+        """
+        if not key_values:
+            return []
+        self.reconnect_if_required()
+        key_values = [
+            candidate
+            for key in key_values
+            for candidate in itertools.product(*(self._session_time_candidates(value) for value in key))
+        ]
+        quote_identifier = lambda name: f'`{name.replace("`", "``")}`'
+        quoted_keys = ', '.join(quote_identifier(key) for key in primary_keys)
+        if len(primary_keys) == 1:
+            placeholders = ', '.join(['%s'] * len(key_values))
+            condition = f'{quoted_keys} IN ({placeholders})'
+        else:
+            row_placeholder = '(' + ', '.join(['%s'] * len(primary_keys)) + ')'
+            placeholders = ', '.join([row_placeholder] * len(key_values))
+            condition = f'({quoted_keys}) IN ({placeholders})'
+        params = [value for key in key_values for value in key]
+        self.cursor.execute(f'SELECT * FROM {quote_identifier(table_name)} WHERE {condition}', tuple(params))
+        return self._attach_timezone(self.cursor.fetchall())
+
+    def _session_time_candidates(self, value):
+        """Return the stored wall-clock times that ``_attach_timezone`` reads as this instant.
+
+        Usually one, but a wall time inside a DST gap (e.g. 02:30 when clocks jump
+        from 02:00 to 03:00) reads as the same instant as the valid time an hour later.
+        """
+        if not isinstance(value, datetime.datetime) or value.tzinfo is None:
+            return [value]
+        tz = zoneinfo.ZoneInfo(self.mysql_timezone or 'UTC')
+        value = value.astimezone(datetime.timezone.utc)
+        candidates = []
+        for probe in (value - datetime.timedelta(days=1), value, value + datetime.timedelta(days=1)):
+            wall = (value + probe.astimezone(tz).utcoffset()).replace(tzinfo=None)
+            # Convert before comparing: PEP 495 makes a gap time unequal to every other zone.
+            if wall not in candidates and wall.replace(tzinfo=tz).astimezone(datetime.timezone.utc) == value:
+                candidates.append(wall)
+        return candidates or [value.astimezone(tz).replace(tzinfo=None)]
+
+    def _attach_timezone(self, records):
         if self.mysql_timezone and self.mysql_timezone != 'UTC':
             tz = zoneinfo.ZoneInfo(self.mysql_timezone)
             normalized_records = []
