@@ -6,6 +6,7 @@ import re
 import datetime
 from pyparsing import Suppress, CaselessKeyword, Word, alphas, alphanums, delimitedList
 import copy
+from logging import getLogger
 
 from .table_structure import TableStructure, TableField
 from .enum import (
@@ -14,6 +15,9 @@ from .enum import (
     extract_enum_or_set_values
 )
 from .mysql_api import MySQLApi
+
+
+logger = getLogger(__name__)
 
 
 CHARSET_MYSQL_TO_PYTHON = {
@@ -375,6 +379,15 @@ def convert_timestamp_to_datetime64(input_str, timezone='UTC'):
 
 
 class MysqlToClickhouseConverter:
+    # ALTER TABLE clauses that only change MySQL table options or execution hints.
+    ALTER_TABLE_OPTION_OPS = {
+        'algorithm', 'lock', 'force', 'engine', 'comment', 'character', 'charset', 'default',
+        'collate', 'row_format', 'key_block_size', 'order', 'enable', 'disable', 'checksum',
+        'pack_keys', 'max_rows', 'min_rows', 'avg_row_length', 'delay_key_write',
+        'stats_persistent', 'stats_auto_recalc', 'stats_sample_pages', 'page_checksum',
+        'transactional',
+    }
+
     def __init__(self, db_replicator: 'DbReplicator' = None):  # noqa: F821
         self.db_replicator = db_replicator
         self.types_mapping = {}
@@ -767,15 +780,31 @@ class MysqlToClickhouseConverter:
         if tokens[0].lower() != 'alter':
             raise Exception('wrong query')
 
-        if tokens[1].lower() != 'table':
-            raise Exception('wrong query')
+        # ALTER [ONLINE] [IGNORE] TABLE [IF EXISTS] tbl_name
+        table_token_idx = 1
+        while table_token_idx < len(tokens) and tokens[table_token_idx].lower() in ('online', 'ignore'):
+            table_token_idx += 1
+        if table_token_idx >= len(tokens) or tokens[table_token_idx].lower() != 'table':
+            # ALTER USER / VIEW / EVENT / DATABASE ... do not change replicated data.
+            logger.info(f'ignoring non-table ALTER query: {mysql_query}')
+            return
+        tokens = tokens[table_token_idx + 1:]
+        table_if_exists = [t.lower() for t in tokens[:2]] == ['if', 'exists']
+        if table_if_exists:
+            tokens = tokens[2:]
 
-        db_name, table_name, matches_config = self.get_db_and_table_name(tokens[2], db_name)
+        db_name, table_name, matches_config = self.get_db_and_table_name(tokens[0], db_name)
 
         if not matches_config:
             return
 
-        subqueries = ' '.join(tokens[3:])
+        if (
+            table_if_exists and self.db_replicator and
+            table_name not in self.db_replicator.state.tables_structure
+        ):
+            return
+
+        subqueries = ' '.join(tokens[1:])
         subqueries = split_high_level(subqueries, ',')
 
         for subquery in subqueries:
@@ -785,11 +814,30 @@ class MysqlToClickhouseConverter:
             op_name = tokens[0].lower()
             tokens = tokens[1:]
 
+            if op_name in self.ALTER_TABLE_OPTION_OPS or '=' in op_name:
+                continue
+
+            if not tokens:
+                raise Exception(f'operation {op_name} not implement, query: {subquery}, full query: {mysql_query}')
+
+            if op_name in ('add', 'drop') and tokens[0].lower() == 'partition':
+                logger.warning(f'ignoring partition operation for {table_name}: {mysql_query}')
+                continue
+
+            if op_name in ('add', 'drop') and self._is_primary_key_clause(tokens):
+                if op_name == 'add':
+                    self.__convert_alter_table_add_primary_key(db_name, table_name, subquery)
+                else:
+                    # ClickHouse cannot change ORDER BY in place.  Keep the current
+                    # key; a following ADD PRIMARY KEY with different columns fails loudly.
+                    logger.warning(f'ignoring DROP PRIMARY KEY for {table_name}: {mysql_query}')
+                continue
+
             if tokens[0].lower() == 'column':
                 tokens = tokens[1:]
 
             if op_name == 'add':
-                if tokens[0].lower() in ('constraint', 'index', 'foreign', 'unique', 'key'):
+                if tokens[0].lower() in ('constraint', 'index', 'foreign', 'unique', 'key', 'fulltext', 'spatial'):
                     continue
                 # Handle cases where keywords are combined with parentheses: INDEX(col), CONSTRAINT(name), etc.
                 for keyword in ('constraint', 'index', 'foreign', 'unique', 'key'):
@@ -800,7 +848,7 @@ class MysqlToClickhouseConverter:
                 continue
 
             if op_name == 'drop':
-                if tokens[0].lower() in ('constraint', 'index', 'foreign', 'unique', 'key'):
+                if tokens[0].lower() in ('constraint', 'index', 'foreign', 'unique', 'key', 'check'):
                     continue
                 # Handle cases where keywords are combined with parentheses: INDEX(col), CONSTRAINT(name), etc.
                 for keyword in ('constraint', 'index', 'foreign', 'unique', 'key'):
@@ -854,7 +902,7 @@ class MysqlToClickhouseConverter:
              (                           # start capture group for a token 
                `[^`]+`(?:\([^)]*\))?      |   # backquoted identifier w/ optional parentheses
                \w+(?:\([^)]*\))?          |   # a word with optional parentheses
-               '(?:\\'|[^'])*'           |   # a single-quoted string
+               '(?:\\'|''|[^'])*'        |   # a single-quoted string ('' is an escaped quote)
                "(?:\\"|[^"])*"           |   # a double-quoted string
                [^\s]+                      # fallback: any sequence of non-whitespace characters
              )
@@ -900,7 +948,121 @@ class MysqlToClickhouseConverter:
         else:
             return [column_name] + param_tokens
 
+    @staticmethod
+    def _is_primary_key_clause(tokens):
+        lowered = [token.lower() for token in tokens]
+        if lowered[:1] == ['primary'] or (lowered and lowered[0].startswith('primary(')):
+            return True
+        # CONSTRAINT [symbol] PRIMARY KEY (...)
+        return lowered[:1] == ['constraint'] and 'primary' in lowered[1:3]
+
+    @staticmethod
+    def _parse_primary_key_columns(subquery):
+        match = re.search(r'\bprimary\s+key\b[^(]*\((.*)\)', subquery, re.IGNORECASE | re.DOTALL)
+        if not match:
+            raise Exception('cannot parse primary key columns', subquery)
+        columns = []
+        for column in split_high_level(match.group(1), ','):
+            column = column.strip()
+            column = re.sub(r'\s+(asc|desc)$', '', column, flags=re.IGNORECASE)
+            column = re.sub(r'\(\d+\)$', '', column)  # prefix length
+            columns.append(strip_sql_name(column))
+        if not columns or not all(columns):
+            raise Exception('cannot parse primary key columns', subquery)
+        return columns
+
+    @staticmethod
+    def _strip_if_exists(tokens, if_not_exists):
+        expected = ['if', 'not', 'exists'] if if_not_exists else ['if', 'exists']
+        if [token.lower() for token in tokens[:len(expected)]] == expected:
+            return tokens[len(expected):], True
+        return tokens, False
+
+    def _is_waiting_for_primary_key(self, table_name):
+        if not self.db_replicator:
+            return False
+        structure = self.db_replicator.state.tables_structure.get(table_name)
+        return structure is not None and not structure[1].primary_keys
+
+    def _execute_table_ddl(self, table_name, query):
+        if not self.db_replicator:
+            return
+        if self._is_waiting_for_primary_key(table_name):
+            # The ClickHouse table is created when MySQL adds the primary key.
+            logger.info(f'table {table_name} has no primary key yet, skip ClickHouse DDL: {query}')
+            return
+        self.db_replicator.clickhouse_api.execute_command(query)
+
+    def __convert_alter_table_add_primary_key(self, db_name, table_name, subquery):
+        primary_keys = self._parse_primary_key_columns(subquery)
+        if not self.db_replicator:
+            return
+
+        mysql_table_structure, ch_table_structure = self.db_replicator.state.tables_structure[table_name]
+        if ch_table_structure.primary_keys:
+            if list(ch_table_structure.primary_keys) == primary_keys:
+                return
+            raise Exception(
+                f'changing primary key of replicated table {table_name} from '
+                f'{ch_table_structure.primary_keys} to {primary_keys} is not supported; '
+                f'the ClickHouse ORDER BY cannot follow it. Re-run initial replication for this table.'
+            )
+
+        mysql_table_structure.primary_keys = primary_keys
+        mysql_table_structure.preprocess()
+        ch_table_structure.primary_keys = list(primary_keys)
+        ch_table_structure.preprocess()
+        ch_table_structure.if_not_exists = True
+        logger.info(f'primary key {primary_keys} added to {table_name}, creating ClickHouse table')
+        self.db_replicator.create_clickhouse_table(table_name, ch_table_structure)
+
+    CLICKHOUSE_NUMERIC_TYPE_RE = re.compile(r'^(u?int\d+|float\d+|decimal(\d+)?\(.*\)|bool)$', re.IGNORECASE)
+    CLICKHOUSE_STRING_TYPE_RE = re.compile(r'^(string|fixedstring\(\d+\)|enum(8|16)\(.*\))$', re.IGNORECASE)
+
+    @classmethod
+    def _clickhouse_default_clause(cls, column_type_ch, mysql_parameters):
+        """DEFAULT for ClickHouse ADD COLUMN from a literal MySQL default.
+
+        MySQL fills existing rows with the column default without writing row
+        events, so ClickHouse must use the same default for rows it already has.
+        Only plain numeric and string literals are translated; anything else
+        (functions, dates, escape sequences) keeps ClickHouse's type default.
+        """
+        tokens = re.findall(r"'(?:[^'\\]|\\.|'')*'|[^\s']+", mysql_parameters)
+        literal = None
+        for idx, token in enumerate(tokens[:-1]):
+            if token.lower() == 'default':
+                literal = tokens[idx + 1]
+                break
+        if literal is None:
+            return ''
+        if not literal.startswith("'") and not re.fullmatch(r'[-+]?\d+(\.\d+)?', literal):
+            return ''
+        if literal.startswith("'"):
+            value = literal[1:-1]
+            if '\\' in value:
+                return ''
+            value = value.replace("''", "'")
+        else:
+            value = literal
+
+        base_type = column_type_ch.strip()
+        while re.match(r'^(nullable|lowcardinality)\(', base_type, re.IGNORECASE):
+            base_type = base_type[base_type.index('(') + 1:-1].strip()
+
+        if cls.CLICKHOUSE_NUMERIC_TYPE_RE.match(base_type):
+            if not re.fullmatch(r'[-+]?\d+(\.\d+)?', value):
+                return ''
+            if base_type.lower() == 'bool':
+                return ' DEFAULT ' + ('false' if float(value) == 0 else 'true')
+            return f' DEFAULT {value}'
+        if cls.CLICKHOUSE_STRING_TYPE_RE.match(base_type):
+            escaped = value.replace("'", "\\'")
+            return f" DEFAULT '{escaped}'"
+        return ''
+
     def __convert_alter_table_add_column(self, db_name, table_name, tokens):
+        tokens, if_not_exists = self._strip_if_exists(tokens, if_not_exists=True)
         tokens = self._tokenize_alter_query(' '.join(tokens))
 
         if len(tokens) < 2:
@@ -915,6 +1077,7 @@ class MysqlToClickhouseConverter:
                 raise Exception('wrong tokens count', tokens)
         elif tokens[-1].lower() == 'first':
             column_first = True
+            tokens = tokens[:-1]
 
         column_name = strip_sql_name(tokens[0])
         column_type_mysql = tokens[1]
@@ -928,7 +1091,13 @@ class MysqlToClickhouseConverter:
             mysql_table_structure: TableStructure = table_structure[0]
             ch_table_structure: TableStructure = table_structure[1]
 
-            if column_first:
+            if column_after is None and not column_first:
+                column_after = strip_sql_name(mysql_table_structure.fields[-1].name)
+
+            if mysql_table_structure.has_field(column_name):
+                if not if_not_exists:
+                    logger.warning(f'column {column_name} already exists in {table_name}, skip adding it to structure')
+            elif column_first:
                 mysql_table_structure.add_field_first(
                     TableField(name=column_name, field_type=column_type_mysql)
                 )
@@ -937,9 +1106,6 @@ class MysqlToClickhouseConverter:
                     TableField(name=column_name, field_type=column_type_ch)
                 )
             else:
-                if column_after is None:
-                    column_after = strip_sql_name(mysql_table_structure.fields[-1].name)
-
                 mysql_table_structure.add_field_after(
                     TableField(name=column_name, field_type=column_type_mysql),
                     column_after,
@@ -952,16 +1118,19 @@ class MysqlToClickhouseConverter:
 
         target_table_name = self.db_replicator.get_target_table_name(table_name) if self.db_replicator else table_name
         on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause() if self.db_replicator else ''
-        query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} ADD COLUMN `{column_name}` {column_type_ch}'
+        # IF NOT EXISTS keeps a replayed DDL event from failing after ClickHouse
+        # already applied it.
+        default_clause = self._clickhouse_default_clause(column_type_ch, column_type_mysql_parameters)
+        query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} ADD COLUMN IF NOT EXISTS `{column_name}` {column_type_ch}{default_clause}'
         if column_first:
             query += ' FIRST'
-        else:
-            query += f' AFTER {column_after}'
+        elif column_after is not None:
+            query += f' AFTER `{column_after}`'
 
-        if self.db_replicator:
-            self.db_replicator.clickhouse_api.execute_command(query)
+        self._execute_table_ddl(table_name, query)
 
     def __convert_alter_table_drop_column(self, db_name, table_name, tokens):
+        tokens, if_exists = self._strip_if_exists(tokens, if_not_exists=False)
         if len(tokens) != 1:
             raise Exception('wrong tokens count', tokens)
 
@@ -973,16 +1142,40 @@ class MysqlToClickhouseConverter:
             mysql_table_structure: TableStructure = table_structure[0]
             ch_table_structure: TableStructure = table_structure[1]
 
-            mysql_table_structure.remove_field(field_name=column_name)
-            ch_table_structure.remove_field(field_name=column_name)
+            if column_name in mysql_table_structure.primary_keys:
+                raise Exception(f'cannot drop primary key column {column_name} of {table_name}')
+            if mysql_table_structure.has_field(column_name):
+                mysql_table_structure.remove_field(field_name=column_name)
+            elif not if_exists:
+                logger.warning(f'column {column_name} not found in {table_name}, skip removing it from structure')
+            if ch_table_structure.has_field(column_name):
+                ch_table_structure.remove_field(field_name=column_name)
 
         target_table_name = self.db_replicator.get_target_table_name(table_name) if self.db_replicator else table_name
         on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause() if self.db_replicator else ''
-        query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} DROP COLUMN {column_name}'
-        if self.db_replicator:
-            self.db_replicator.clickhouse_api.execute_command(query)
+        query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} DROP COLUMN IF EXISTS `{column_name}`'
+        self._execute_table_ddl(table_name, query)
+
+    @staticmethod
+    def _split_column_position(tokens):
+        """Strip a trailing FIRST / AFTER col from a column definition."""
+        if len(tokens) >= 2 and tokens[-2].lower() == 'after':
+            return tokens[:-2], strip_sql_name(tokens[-1]), False
+        if tokens and tokens[-1].lower() == 'first':
+            return tokens[:-1], None, True
+        return tokens, None, False
+
+    @staticmethod
+    def _column_position_clause(column_after, column_first):
+        if column_first:
+            return ' FIRST'
+        if column_after is not None:
+            return f' AFTER `{column_after}`'
+        return ''
 
     def __convert_alter_table_modify_column(self, db_name, table_name, tokens):
+        tokens, _ = self._strip_if_exists(tokens, if_not_exists=False)
+        tokens, column_after, column_first = self._split_column_position(tokens)
         if len(tokens) < 2:
             raise Exception('wrong tokens count', tokens)
 
@@ -1006,6 +1199,12 @@ class MysqlToClickhouseConverter:
                 TableField(name=column_name, field_type=column_type_ch),
             )
 
+            # MySQL physically reorders the column, and binlog rows follow the
+            # new order; the tracked structure must too.
+            if column_first or column_after is not None:
+                mysql_table_structure.move_field(column_name, after=column_after, first=column_first)
+                ch_table_structure.move_field(column_name, after=column_after, first=column_first)
+
         target_table_name = self.db_replicator.get_target_table_name(table_name) if self.db_replicator else table_name
         on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause() if self.db_replicator else ''
         # Check if we're converting from nullable to non-nullable
@@ -1025,9 +1224,11 @@ class MysqlToClickhouseConverter:
                     inner_type = field_type
                 default_clause = f' DEFAULT {self.__get_default_value_for_type(inner_type)}'
         
-        query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} MODIFY COLUMN `{column_name}` {column_type_ch}{default_clause}'
-        if self.db_replicator:
-            self.db_replicator.clickhouse_api.execute_command(query)
+        query = (
+            f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} MODIFY COLUMN `{column_name}` '
+            f'{column_type_ch}{default_clause}{self._column_position_clause(column_after, column_first)}'
+        )
+        self._execute_table_ddl(table_name, query)
 
     def __get_default_value_for_type(self, ch_type: str) -> str:
         """Get appropriate default value for ClickHouse type when converting from nullable to non-nullable"""
@@ -1148,6 +1349,8 @@ class MysqlToClickhouseConverter:
         return ''
 
     def __convert_alter_table_change_column(self, db_name, table_name, tokens):
+        tokens, _ = self._strip_if_exists(tokens, if_not_exists=False)
+        tokens, column_after, column_first = self._split_column_position(tokens)
         if len(tokens) < 3:
             raise Exception('wrong tokens count', tokens)
 
@@ -1168,7 +1371,8 @@ class MysqlToClickhouseConverter:
             target_table_name = self.db_replicator.get_target_table_name(table_name)
             on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause()
 
-            if current_column_type_ch != column_type_ch:
+            is_moved = column_first or column_after is not None
+            if current_column_type_ch != column_type_ch or is_moved:
 
                 mysql_table_structure.update_field(
                     TableField(name=column_name, field_type=column_type_mysql),
@@ -1178,18 +1382,22 @@ class MysqlToClickhouseConverter:
                     TableField(name=column_name, field_type=column_type_ch),
                 )
 
-                query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} MODIFY COLUMN {column_name} {column_type_ch}'
-                self.db_replicator.clickhouse_api.execute_command(query)
+                if is_moved:
+                    mysql_table_structure.move_field(column_name, after=column_after, first=column_first)
+                    ch_table_structure.move_field(column_name, after=column_after, first=column_first)
+
+                query = (
+                    f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} MODIFY COLUMN `{column_name}` '
+                    f'{column_type_ch}{self._column_position_clause(column_after, column_first)}'
+                )
+                self._execute_table_ddl(table_name, query)
 
             if column_name != new_column_name:
-                curr_field_mysql = mysql_table_structure.get_field(column_name)
-                curr_field_clickhouse = ch_table_structure.get_field(column_name)
+                mysql_table_structure.rename_field(column_name, new_column_name)
+                ch_table_structure.rename_field(column_name, new_column_name)
 
-                curr_field_mysql.name = new_column_name
-                curr_field_clickhouse.name = new_column_name
-
-                query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} RENAME COLUMN {column_name} TO {new_column_name}'
-                self.db_replicator.clickhouse_api.execute_command(query)
+                query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} RENAME COLUMN IF EXISTS `{column_name}` TO `{new_column_name}`'
+                self._execute_table_ddl(table_name, query)
 
     def __convert_alter_table_rename_column(self, db_name, table_name, tokens):
         """
@@ -1215,30 +1423,14 @@ class MysqlToClickhouseConverter:
                 mysql_table_structure: TableStructure = table_structure[0]
                 ch_table_structure: TableStructure = table_structure[1]
                 
-                # Update field name in MySQL structure
-                mysql_field = mysql_table_structure.get_field(old_column_name)
-                if mysql_field:
-                    mysql_field.name = new_column_name
-                else:
-                    raise Exception(f'Column {old_column_name} not found in MySQL structure')
-                
-                # Update field name in ClickHouse structure
-                ch_field = ch_table_structure.get_field(old_column_name)
-                if ch_field:
-                    ch_field.name = new_column_name
-                else:
-                    raise Exception(f'Column {old_column_name} not found in ClickHouse structure')
-                
-                # Preprocess to update primary key IDs if the renamed column is part of the primary key
-                mysql_table_structure.preprocess()
-                ch_table_structure.preprocess()
+                mysql_table_structure.rename_field(old_column_name, new_column_name)
+                ch_table_structure.rename_field(old_column_name, new_column_name)
             
         # Execute the RENAME COLUMN command in ClickHouse
         target_table_name = self.db_replicator.get_target_table_name(table_name) if self.db_replicator else table_name
         on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause() if self.db_replicator else ''
-        query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} RENAME COLUMN `{old_column_name}` TO `{new_column_name}`'
-        if self.db_replicator:
-            self.db_replicator.clickhouse_api.execute_command(query)
+        query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} RENAME COLUMN IF EXISTS `{old_column_name}` TO `{new_column_name}`'
+        self._execute_table_ddl(table_name, query)
 
     def _handle_create_table_like(self, create_statement, source_table_name, target_table_name, is_query_api=True):
         """
@@ -1323,7 +1515,7 @@ class MysqlToClickhouseConverter:
         # If we got here, we couldn't determine the structure
         raise Exception(f"Could not determine structure for source table '{source_table_name}' in LIKE statement", create_statement)
 
-    def parse_create_table_query(self, mysql_query) -> tuple[TableStructure, TableStructure]:
+    def parse_create_table_query(self, mysql_query, allow_missing_primary_key=False) -> tuple[TableStructure, TableStructure]:
         # Special handling for CREATE TABLE LIKE statements
         if 'LIKE' in mysql_query.upper():
             # Check if this is a CREATE TABLE LIKE statement using regex
@@ -1339,7 +1531,9 @@ class MysqlToClickhouseConverter:
                 return self._handle_create_table_like(mysql_query, source_table_name, new_table_name, True)
 
         # Regular parsing for non-LIKE statements
-        mysql_table_structure = self.parse_mysql_table_structure(mysql_query)
+        mysql_table_structure = self.parse_mysql_table_structure(
+            mysql_query, allow_missing_primary_key=allow_missing_primary_key,
+        )
         ch_table_structure = self.convert_table_structure(mysql_table_structure)
         return mysql_table_structure, ch_table_structure
 
@@ -1468,7 +1662,7 @@ class MysqlToClickhouseConverter:
         
         return ''.join(result)
 
-    def parse_mysql_table_structure(self, create_statement, required_table_name=None):
+    def parse_mysql_table_structure(self, create_statement, required_table_name=None, allow_missing_primary_key=False):
         create_statement = self._strip_comments(create_statement)
 
         structure = TableStructure()
@@ -1619,7 +1813,7 @@ class MysqlToClickhouseConverter:
             if structure.has_field('id'):
                 structure.primary_keys = ['id']
 
-        if not structure.primary_keys:
+        if not structure.primary_keys and not allow_missing_primary_key:
             raise Exception(f'No primary key for table {structure.table_name}, {create_statement}')
 
         structure.preprocess()

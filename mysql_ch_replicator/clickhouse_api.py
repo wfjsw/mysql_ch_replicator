@@ -92,6 +92,9 @@ class ClickhouseApi:
     SESSION_IS_LOCKED_ERROR_CODE = 373
     TOO_MANY_MUTATIONS_ERROR_CODE = 692
     DISTRIBUTED_TABLE_SUFFIX = '_distributed'
+    # Versions are persisted in blocks: a reservation is saved before any version
+    # from it is inserted, so a restart never reuses versions ClickHouse already has.
+    VERSION_RESERVATION_SIZE = 1_000_000
 
     class ShutdownRequested(Exception):
         pass
@@ -114,6 +117,8 @@ class ClickhouseApi:
             settings={'final': 1},
         )
         self.tables_last_record_version = {}
+        self.tables_reserved_record_version = {}
+        self.on_version_reservation = None
         self.stats = GeneralStats()
 
     def get_stats(self):
@@ -282,6 +287,19 @@ class ClickhouseApi:
     def set_last_used_version(self, table_name, last_used_version):
         self.tables_last_record_version[table_name] = last_used_version
 
+    def reserve_versions(self, table_name, last_version):
+        reserved_version = self.tables_reserved_record_version.get(table_name)
+        if reserved_version is not None and last_version <= reserved_version:
+            return
+        self.tables_reserved_record_version[table_name] = last_version + self.VERSION_RESERVATION_SIZE
+        if self.on_version_reservation is not None:
+            self.on_version_reservation()
+
+    def ensure_version_at_least(self, table_name, version):
+        if version > self.get_last_used_version(table_name):
+            self.set_last_used_version(table_name, version)
+        self.reserve_versions(table_name, self.get_last_used_version(table_name))
+
     def get_on_cluster_clause(self):
         if self.clickhouse_settings.cluster:
             return f'ON CLUSTER {self.clickhouse_settings.cluster}' 
@@ -385,6 +403,8 @@ class ClickhouseApi:
         else:
             current_version = self.get_last_used_version(table_name) + 1
             record_versions = range(current_version, current_version + len(records))
+            if records:
+                self.reserve_versions(table_name, current_version + len(records))
 
         records_to_insert = []
         for record, record_version in zip(records, record_versions):
@@ -417,12 +437,13 @@ class ClickhouseApi:
             records_to_insert.append(tuple(record) + (record_version,))
 
         # in cluster mode we want to insert data to distributed so that its replicated among other shards & replicas
+        insert_table_name = table_name
         if self.clickhouse_settings.cluster:
-            table_name += self.DISTRIBUTED_TABLE_SUFFIX
+            insert_table_name += self.DISTRIBUTED_TABLE_SUFFIX
 
-        full_table_name = f'`{table_name}`'
+        full_table_name = f'`{insert_table_name}`'
         if '.' not in full_table_name:
-            full_table_name = f'`{self.database}`.`{table_name}`'
+            full_table_name = f'`{self.database}`.`{insert_table_name}`'
 
         duration = 0.0
         for attempt in range(ClickhouseApi.MAX_RETRIES):

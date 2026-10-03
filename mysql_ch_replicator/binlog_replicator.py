@@ -27,6 +27,9 @@ from .utils import GracefulKiller
 
 logger = getLogger(__name__)
 
+# ER_MASTER_FATAL_ERROR_READING_BINLOG, e.g. "Could not find first log file name in binary log index file"
+BINLOG_NOT_AVAILABLE_ERROR_CODE = 1236
+
 
 class EventType(Enum):
     UNKNOWN = 0
@@ -42,6 +45,10 @@ class LogEvent:
     table_name: str = ''
     records: object = None
     event_type: int = EventType.UNKNOWN.value
+    # UPDATE rows only: per record, {column index: value before the update} for
+    # the columns the update changed (None if nothing changed).  Lets the consumer
+    # remove the previous version when a ClickHouse sorting/partition key moved.
+    before_changes: list = None
 
 
 class FileWriter:
@@ -63,11 +70,15 @@ class FileWriter:
         curr_time = time.time()
         if curr_time - self.last_flush_time > FileWriter.FLUSH_INTERVAL:
             self.file.flush()
-        self.num_records += len(log_event.records)
+        if log_event.event_type == EventType.QUERY.value:
+            self.num_records += 1  # records is the SQL text
+        else:
+            self.num_records += len(log_event.records)
 
 
 class FileReader:
     def __init__(self, file_path):
+        self.file_path = file_path
         self.file = open(file_path, 'rb')
         self.current_buffer = b''
         self.file_num = int(os.path.basename(file_path).split('.')[0])
@@ -115,24 +126,29 @@ def get_file_name_by_num(data_dir, db_name, file_num):
 
 
 class DataReader:
+    GAP_CHECK_INTERVAL = 60
+
     def __init__(self, replicator_settings: BinlogReplicatorSettings, db_name: str):
         self.data_dir = replicator_settings.data_dir
         self.db_name = db_name
         self.current_file_reader: FileReader = None
+        self.last_gap_check_time = 0
 
     def get_last_transaction_id(self):
-        last_file_name = self.get_last_file_name()
-        if last_file_name is None:
-            return None
-        file_reader = FileReader(file_path=last_file_name)
-        last_transaction_id = None
-        while True:
-            event = file_reader.read_next_event()
-            if event is None:
-                break
-            last_transaction_id = event.transaction_id
-        file_reader.close()
-        return last_transaction_id
+        # The newest file can still be empty right after rotation; fall back to
+        # the newest file that has events.
+        for file_num in reversed(get_existing_file_nums(self.data_dir, self.db_name)):
+            file_reader = FileReader(get_file_name_by_num(self.data_dir, self.db_name, file_num))
+            last_transaction_id = None
+            while True:
+                event = file_reader.read_next_event()
+                if event is None:
+                    break
+                last_transaction_id = event.transaction_id
+            file_reader.close()
+            if last_transaction_id is not None:
+                return last_transaction_id
+        return None
 
     def get_last_file_name(self):
         existing_file_nums = get_existing_file_nums(self.data_dir, self.db_name)
@@ -153,7 +169,10 @@ class DataReader:
     def get_first_transaction_in_file(self, file_num):
         file_name = get_file_name_by_num(self.data_dir, self.db_name, file_num)
         file_reader = FileReader(file_name)
-        first_event = file_reader.read_next_event()
+        try:
+            first_event = file_reader.read_next_event()
+        finally:
+            file_reader.close()
         if first_event is None:
             return None
         return first_event.transaction_id
@@ -208,23 +227,20 @@ class DataReader:
             logger.info(f'set position to the first file {file_name}')
             return
 
-        # Select the file by its first transaction, then scan that file once.
-        # The previous implementation called file_has_transaction() here and
-        # then scanned the same file again to position the reader.  Large
-        # serialized files made every scheduled process restart spend hours in
-        # recovery before the realtime loop could emit stats.
-        # File numbers and transaction ids are monotonic.  Use binary search
-        # so recovery remains quick even when retention leaves tens of
-        # thousands of local files.
-        low, high = 0, len(existing_file_nums)
-        while low < high:
-            mid = (low + high) // 2
-            first_transaction = self.get_first_transaction_in_file(existing_file_nums[mid])
-            if first_transaction <= transaction_id:
-                low = mid + 1
-            else:
-                high = mid
-        matching_file_num = existing_file_nums[max(0, low - 1)]
+        # Start at the newest file whose first event is strictly older than the
+        # checkpoint.  Scan backwards instead of binary searching: first ids are
+        # not monotonic across files (after a producer restart the new file
+        # re-emits events from an older checkpoint), empty files have no first
+        # id, and with legacy shared MariaDB ids the checkpoint's transaction may
+        # start in the previous file.  Every event at or after that file's first
+        # id is in it or a later file, and only the first event of each file is
+        # read, so this stays quick even with a large unread backlog.
+        matching_file_num = existing_file_nums[0]
+        for file_num in reversed(existing_file_nums):
+            first_transaction = self.get_first_transaction_in_file(file_num)
+            if first_transaction is not None and first_transaction < transaction_id:
+                matching_file_num = file_num
+                break
 
         file_name = get_file_name_by_num(self.data_dir, self.db_name, matching_file_num)
         logger.info(f'set position to {file_name}')
@@ -258,12 +274,44 @@ class DataReader:
             next_file_num = self.current_file_reader.file_num + 1
             next_file_path = get_file_name_by_num(self.data_dir, self.db_name, next_file_num)
             if not os.path.exists(next_file_path):
-                return None
+                next_file_num = self._find_file_after_gap()
+                if next_file_num is None:
+                    return None
+                next_file_path = get_file_name_by_num(self.data_dir, self.db_name, next_file_num)
+            if self.current_file_reader.current_buffer:
+                logger.warning(
+                    f'{self.current_file_reader.file_path} ends with an incomplete event '
+                    f'({len(self.current_file_reader.current_buffer)} bytes); continuing with {next_file_path}'
+                )
             logger.debug(f'switching to next file {next_file_path}')
+            self.current_file_reader.close()
             self.current_file_reader = FileReader(next_file_path)
             return self.read_next_event()
 
         return result
+
+    def _find_file_after_gap(self):
+        """Return the first file after a hole in the numbering, at most once a minute.
+
+        The producer numbers files contiguously, but a file removed out of band
+        must not stop the reader forever while newer files keep arriving.
+        """
+        now = time.time()
+        if now - self.last_gap_check_time < self.GAP_CHECK_INTERVAL:
+            return None
+        self.last_gap_check_time = now
+        current_file_num = self.current_file_reader.file_num
+        newer_file_nums = [
+            file_num for file_num in get_existing_file_nums(self.data_dir, self.db_name)
+            if file_num > current_file_num
+        ]
+        if not newer_file_nums:
+            return None
+        logger.error(
+            f'local binlog files {current_file_num + 1}..{newer_file_nums[0] - 1} are missing; '
+            f'events in them are lost, continuing with file {newer_file_nums[0]}'
+        )
+        return newer_file_nums[0]
 
 
 class DataWriter:
@@ -549,6 +597,8 @@ class BinlogReplicator:
                         log_event.records = event.query
                     else:
                         log_event.records = []
+                        if isinstance(event, UpdateRowsEvent):
+                            log_event.before_changes = []
 
                         for row in event.rows:
                             if isinstance(event, DeleteRowsEvent):
@@ -557,9 +607,15 @@ class BinlogReplicator:
                                 log_event.records.append(vals)
 
                             elif isinstance(event, UpdateRowsEvent):
-                                vals = row["after_values"]
-                                vals = list(vals.values())
-                                log_event.records.append(vals)
+                                after_values = row["after_values"]
+                                before_values = row["before_values"]
+                                log_event.records.append(list(after_values.values()))
+                                changes = {
+                                    idx: before_values[name]
+                                    for idx, name in enumerate(after_values)
+                                    if name in before_values and before_values[name] != after_values[name]
+                                }
+                                log_event.before_changes.append(changes or None)
 
                             elif isinstance(event, WriteRowsEvent):
                                 vals = row["values"]
@@ -589,6 +645,14 @@ class BinlogReplicator:
                     time.sleep(BinlogReplicator.READ_LOG_INTERVAL)
 
             except OperationalError as e:
+                if e.args and e.args[0] == BINLOG_NOT_AVAILABLE_ERROR_CODE:
+                    # The server purged the binlog we need.  Retrying would block
+                    # on a dead dump connection and silently capture nothing.
+                    logger.critical(
+                        f'MySQL no longer has the binlog to resume from ({e}); events since '
+                        f'{self.state.prev_last_seen_transaction} are lost. A full re-replication is required.'
+                    )
+                    raise
                 logger.error(f'operational error {str(e)}', exc_info=True)
                 time.sleep(15)
             except Exception as e:

@@ -35,6 +35,7 @@ class _DummyState:
 class _DummyClickHouseApi:
     def __init__(self):
         self.tables_last_record_version = {}
+        self.tables_reserved_record_version = {}
 
     def get_max_record_version(self, table_name):
         return 0

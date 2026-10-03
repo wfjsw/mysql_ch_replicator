@@ -6,7 +6,13 @@ import pymysql
 from pymysql.constants.COMMAND import COM_BINLOG_DUMP, COM_REGISTER_SLAVE
 from pymysql.cursors import DictCursor
 
-from .constants.BINLOG import TABLE_MAP_EVENT, ROTATE_EVENT, FORMAT_DESCRIPTION_EVENT
+from .constants.BINLOG import (
+    TABLE_MAP_EVENT, ROTATE_EVENT, FORMAT_DESCRIPTION_EVENT, HEARTBEAT_LOG_EVENT,
+)
+
+# Event header flag for events the server synthesizes for the dump stream
+# (fake ROTATE / FORMAT_DESCRIPTION); they do not occupy space in the binlog.
+LOG_EVENT_ARTIFICIAL_F = 0x20
 from .event import (
     QueryEvent,
     RotateEvent,
@@ -659,6 +665,20 @@ class BinLogStreamReader(object):
 
             elif binlog_event.log_pos:
                 self.log_pos = binlog_event.log_pos
+            elif (
+                self.log_pos is not None
+                and not binlog_event.flags & LOG_EVENT_ARTIFICIAL_F
+                and binlog_event.event_type not in (HEARTBEAT_LOG_EVENT, FORMAT_DESCRIPTION_EVENT)
+            ):
+                # MariaDB writes log_pos=0 for the events inside a transaction
+                # (TABLE_MAP, *_ROWS).  Keeping the previous value gives every row
+                # event of a transaction the same position, and consumers that
+                # de-duplicate by position then drop all but the first one.
+                # Advance by the event size instead.  Events the server does not
+                # send (e.g. ANNOTATE_ROWS) are not counted, so this is not always
+                # the exact file offset, but it is deterministic, unique and stays
+                # between the transaction's real GTID and XID end positions.
+                self.log_pos += binlog_event.event_size
 
             if self.end_log_pos and self.log_pos >= self.end_log_pos:
                 # We're currently at, or past, the specified end log position.

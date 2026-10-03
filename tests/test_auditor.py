@@ -154,6 +154,7 @@ def _repairer(*args, repair_batch_size=1000, **kwargs):
     auditor._repair_structures = {}
     auditor._repair_records = {}
     auditor._repair_versions = {}
+    auditor._repair_keys = {}
     auditor.repaired_rows = 0
     auditor.deleted_rows = 0
     auditor.delete_missing_in_mysql = False
@@ -251,6 +252,39 @@ def test_online_repair_deletes_target_only_rows_only_when_explicitly_enabled():
     assert repairer.clickhouse_api.erase_calls == [
         ('orders_replica', ['id'], ['3']),
     ]
+
+
+def test_online_repair_rereads_mysql_before_writing():
+    repairer = _repairer(
+        source_records=[(2, 'scanned value'), (4, 'deleted after scan')],
+        clickhouse_records=[(2, 'clickhouse value')],
+        batch_size=10,
+        repair_batch_size=10,
+    )
+    repairer.audit_table('orders')
+
+    # MySQL changes after the scan; realtime may already have applied it
+    repairer.mysql_api.records = [(2, 'current value')]
+    repairer._flush_repairs('orders')
+
+    assert repairer.clickhouse_api.insert_calls[0][1] == [(2, 'current value')]
+    assert repairer.repaired_rows == 1
+
+
+def test_online_repair_does_not_delete_rows_inserted_after_the_scan():
+    repairer = _repairer(
+        source_records=[],
+        clickhouse_records=[(3, 'stale'), (5, 'inserted after scan')],
+        batch_size=10,
+    )
+    repairer.delete_missing_in_mysql = True
+    repairer.audit_table('orders')
+
+    repairer.mysql_api.records = [(5, 'inserted after scan')]
+    repairer._flush_deletes('orders')
+
+    assert repairer.clickhouse_api.erase_calls == [('orders_replica', ['id'], ['3'])]
+    assert repairer.deleted_rows == 1
 
 
 def test_audit_table_reports_unsupported_primary_key_type_without_reading_rows():

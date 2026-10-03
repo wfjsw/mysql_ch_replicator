@@ -107,22 +107,27 @@ def test_record_id_escapes_clickhouse_string_primary_key_values():
     assert record_id == "1,'role\\\\owner\\'s'"
 
 
-def test_record_id_quotes_clickhouse_datetime_primary_key_values():
+def test_record_id_encodes_datetime_primary_key_values_as_the_inserted_instant():
+    """A quoted literal is parsed in the server timezone; inserts use the client's."""
     realtime = DbReplicatorRealtime.__new__(DbReplicatorRealtime)
     structure = _structure(
         fields=[
             TableField(name='id', field_type='UInt64'),
             TableField(name='created_at', field_type='DateTime64(3)'),
+            TableField(name='updated_at', field_type='Nullable(DateTime)'),
         ],
-        primary_keys=['id', 'created_at'],
+        primary_keys=['id', 'created_at', 'updated_at'],
     )
+    created_at = datetime.datetime(2026, 5, 7, 0, 30, 2, 123456)
+    updated_at = datetime.datetime(2026, 5, 7, 0, 30, 2, 999999)
 
-    record_id = realtime._get_record_id(
-        structure,
-        [1, datetime.datetime(2026, 5, 7, 0, 30, 2)],
+    record_id = realtime._get_record_id(structure, [1, created_at, updated_at])
+
+    seconds = int(created_at.timestamp())
+    assert record_id == (
+        f'1,fromUnixTimestamp64Micro({seconds * 1000000 + 123000}),'  # DateTime64(3) keeps milliseconds
+        f'fromUnixTimestamp64Micro({int(updated_at.timestamp()) * 1000000})'  # DateTime keeps seconds
     )
-
-    assert record_id == "1,'2026-05-07 00:30:02'"
 
 
 def test_record_id_quotes_wrapped_clickhouse_date_primary_key_values():

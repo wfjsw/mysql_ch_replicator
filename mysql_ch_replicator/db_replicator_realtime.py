@@ -1,4 +1,7 @@
+import datetime
 import json
+import re
+import uuid
 import os.path
 import time
 from logging import getLogger
@@ -12,6 +15,8 @@ from .common import Status
 
 
 logger = getLogger(__name__)
+
+SQL_IDENTIFIER_RE = re.compile(r'`([^`]+)`|\b([A-Za-z_][A-Za-z0-9_]*)\b')
 
 
 class DbReplicatorRealtime:
@@ -27,6 +32,11 @@ class DbReplicatorRealtime:
         # Initialize internal state
         self.records_to_insert = defaultdict(dict)  # table_name => {record_id=>record, ...}
         self.records_to_delete = defaultdict(set)  # table_name => {record_id, ...}
+        # table_name => {identity, ...}: previous versions of updated rows whose
+        # ClickHouse identity (primary key, ORDER BY and PARTITION BY columns)
+        # changed, so ReplacingMergeTree will not replace them.
+        self.records_to_delete_by_identity = defaultdict(set)
+        self.identity_columns_cache = {}
         self.last_save_state_time = 0
         self.last_dump_stats_time = 0
         self.last_dump_stats_process_time = 0
@@ -118,8 +128,17 @@ class DbReplicatorRealtime:
         logger.info('stopped')
 
     def handle_event(self, event: LogEvent):
-        if self.replicator.state.last_processed_transaction_non_uploaded is not None:
-            if event.transaction_id <= self.replicator.state.last_processed_transaction_non_uploaded:
+        checkpoint = self.replicator.state.last_processed_transaction_non_uploaded
+        if checkpoint is not None:
+            # Files written before the binlog position fix give every row event of
+            # a MariaDB transaction the same id, so a row event with the
+            # checkpoint's id may not have been applied yet.  Re-applying rows in
+            # order is idempotent; skipping them loses data.  DDL has its own
+            # position and must not be replayed.
+            if (
+                event.transaction_id < checkpoint or
+                (event.transaction_id == checkpoint and event.event_type == EventType.QUERY.value)
+            ):
                 now = time.time()
                 if now - self.last_resume_skip_log_time >= self.STATS_DUMP_INTERVAL:
                     self.last_resume_skip_log_time = now
@@ -154,7 +173,7 @@ class DbReplicatorRealtime:
         if curr_time - self.last_save_state_time < self.SAVE_STATE_INTERVAL and not force:
             return
         self.last_save_state_time = curr_time
-        self.replicator.state.tables_last_record_version = self.replicator.clickhouse_api.tables_last_record_version
+        self.replicator.state.tables_last_record_version = self.replicator.clickhouse_api.tables_reserved_record_version
         self.replicator.state.save()
 
     @staticmethod
@@ -204,9 +223,35 @@ class DbReplicatorRealtime:
         return str(value).replace('\\', '\\\\').replace("'", "\\'")
 
     @classmethod
+    def _format_datetime_value(cls, field_type: str, value: datetime.datetime):
+        """Literal for the exact instant clickhouse-connect stores for ``value``.
+
+        A quoted string would be parsed in the server timezone, while inserts
+        encode naive datetimes in the client's local timezone (x.timestamp());
+        when they differ, deletes silently match nothing.
+        """
+        seconds = int(value.timestamp())
+        microseconds = value.microsecond
+        precision_match = re.match(r'datetime64\((\d+)', cls._unwrap_clickhouse_type(field_type).lower())
+        if precision_match is None:
+            microseconds = 0  # DateTime stores whole seconds
+        else:
+            precision = min(int(precision_match.group(1)), 6)
+            scale = 10 ** (6 - precision)
+            microseconds = microseconds // scale * scale
+        return f'fromUnixTimestamp64Micro({seconds * 1000000 + microseconds})'
+
+    @classmethod
     def _format_primary_key_value(cls, field_type: str, value):
         if value is None:
             return 'NULL'
+        if isinstance(value, uuid.UUID):
+            return f"'{value}'"
+        if isinstance(value, datetime.datetime):
+            return cls._format_datetime_value(field_type, value)
+        if isinstance(value, (bytes, bytearray)):
+            # str(b'..') would produce the Python repr, which matches nothing
+            return f"unhex('{bytes(value).hex()}')"
         if cls._is_clickhouse_enum_type(field_type) and not isinstance(value, str):
             return value
         if (
@@ -235,14 +280,74 @@ class DbReplicatorRealtime:
 
         mysql_table_structure = self.replicator.state.tables_structure[event.table_name][0]
         clickhouse_table_structure = self.replicator.state.tables_structure[event.table_name][1]
+        if not clickhouse_table_structure.primary_keys:
+            logger.error(
+                f'dropping {len(event.records)} rows for {event.table_name} at {event.transaction_id}: '
+                'table has no primary key, so it has no ClickHouse table yet'
+            )
+            return
         records = self.replicator.converter.convert_records(event.records, mysql_table_structure, clickhouse_table_structure)
 
         current_table_records_to_insert = self.records_to_insert[event.table_name]
         current_table_records_to_delete = self.records_to_delete[event.table_name]
-        for record in records:
+        current_table_identities_to_delete = self.records_to_delete_by_identity[event.table_name]
+        identity_ids = self._get_identity_column_ids(event.table_name, clickhouse_table_structure)
+        before_changes = event.before_changes or []
+        for idx, record in enumerate(records):
             record_id = self._get_record_id(clickhouse_table_structure, record)
             current_table_records_to_insert[record_id] = record
             current_table_records_to_delete.discard(record_id)
+
+            identity = self._get_identity(clickhouse_table_structure, identity_ids, record)
+            # This row is the newest version of that identity again.
+            current_table_identities_to_delete.discard(identity)
+
+            changes = before_changes[idx] if idx < len(before_changes) else None
+            if not changes or self.replicator.config.ignore_deletes:
+                continue
+            if not any(column_idx in identity_ids for column_idx in changes):
+                continue
+            # The update moved the row to another sorting key or partition: the
+            # previous version is a different ClickHouse row and must be removed
+            # by its full old identity (deleting by primary key would also remove
+            # the new version).
+            previous_raw = list(event.records[idx])
+            for column_idx, value in changes.items():
+                previous_raw[column_idx] = value
+            previous_record = self.replicator.converter.convert_records(
+                [previous_raw], mysql_table_structure, clickhouse_table_structure,
+            )[0]
+            previous_identity = self._get_identity(clickhouse_table_structure, identity_ids, previous_record)
+            if previous_identity != identity:
+                current_table_identities_to_delete.add(previous_identity)
+
+    def _get_identity_column_ids(self, table_name, ch_table_structure):
+        """Columns that tell ClickHouse rows apart: primary key, ORDER BY, PARTITION BY."""
+        field_names = [field.name for field in ch_table_structure.fields]
+        cache_key = (table_name, tuple(field_names), tuple(ch_table_structure.primary_keys))
+        identity_ids = self.identity_columns_cache.get(cache_key)
+        if identity_ids is not None:
+            return identity_ids
+        config = self.replicator.config
+        names = set(ch_table_structure.primary_keys)
+        expressions = (
+            config.get_order_bys(self.replicator.database, table_name) +
+            config.get_partition_bys(self.replicator.database, table_name)
+        )
+        for expression in expressions:
+            for quoted, plain in SQL_IDENTIFIER_RE.findall(expression):
+                name = quoted or plain
+                if name in field_names:
+                    names.add(name)
+        identity_ids = [idx for idx, name in enumerate(field_names) if name in names]
+        self.identity_columns_cache[cache_key] = identity_ids
+        return identity_ids
+
+    def _get_identity(self, ch_table_structure, identity_ids, record):
+        return ','.join(
+            str(self._format_primary_key_value(ch_table_structure.fields[idx].field_type, record[idx]))
+            for idx in identity_ids
+        )
 
     def handle_erase_event(self, event: LogEvent):
         if self.replicator.config.debug_log_level:
@@ -267,6 +372,12 @@ class DbReplicatorRealtime:
 
         table_structure_ch: TableStructure = self.replicator.state.tables_structure[event.table_name][1]
         table_structure_mysql: TableStructure = self.replicator.state.tables_structure[event.table_name][0]
+        if not table_structure_ch.primary_keys:
+            logger.error(
+                f'dropping {len(event.records)} deletes for {event.table_name} at {event.transaction_id}: '
+                'table has no primary key, so it has no ClickHouse table yet'
+            )
+            return
 
         records = self.replicator.converter.convert_records(
             event.records, table_structure_mysql, table_structure_ch, only_primary=True,
@@ -283,20 +394,41 @@ class DbReplicatorRealtime:
         if self.replicator.config.debug_log_level:
             logger.debug(f'processing query event: {event.transaction_id}, query: {event.records}')
         query = strip_sql_comments(event.records)
-        if query.lower().startswith('alter'):
-            self.upload_records(can_flush_deletes=True)
-            self.handle_alter_query(query, event.db_name)
-        if query.lower().startswith('create table'):
-            self.handle_create_table_query(query, event.db_name)
-        if query.lower().startswith('drop table'):
-            self.upload_records(can_flush_deletes=True)
-            self.handle_drop_table_query(query, event.db_name)
-        if query.lower().startswith('rename table'):
-            self.upload_records(can_flush_deletes=True)
-            self.handle_rename_table_query(query, event.db_name)
-        if query.lower().startswith('truncate'):
-            self.upload_records(can_flush_deletes=True)
-            self.handle_truncate_query(query, event.db_name)
+        query_lower = query.lower()
+        handler = None
+        if query_lower.startswith('alter'):
+            handler = self.handle_alter_query
+        elif query_lower.startswith('create table'):
+            handler = self.handle_create_table_query
+        elif query_lower.startswith('drop table'):
+            handler = self.handle_drop_table_query
+        elif query_lower.startswith('rename table'):
+            handler = self.handle_rename_table_query
+        elif query_lower.startswith('truncate'):
+            handler = self.handle_truncate_query
+        if handler is None:
+            return
+
+        # DDL is a barrier.  Buffered rows were converted with the old structure,
+        # so flush all of them (waiting out mutation backpressure) before changing
+        # it.  Afterwards checkpoint the DDL event itself: ClickHouse DDL has side
+        # effects that a restart must never replay from an older checkpoint.
+        self.upload_records(can_flush_deletes=True, defer_deletes=False)
+        if self.has_pending_records():
+            raise Exception(f'records still buffered before DDL at {event.transaction_id}')
+        # Persist "everything before this DDL is applied" first.  If the process
+        # dies after ClickHouse ran the DDL, a restart then replays only the
+        # (idempotent) DDL, never row events converted for the old structure.
+        # The checkpoint sits just below the DDL's id so that rows sharing a
+        # legacy id with the previous event are not replayed either.
+        log_file, log_pos = event.transaction_id
+        self.replicator.state.last_processed_transaction = (log_file, log_pos - 1)
+        self.replicator.state.last_processed_transaction_non_uploaded = (log_file, log_pos - 1)
+        self.save_state_if_required(force=True)
+        handler(query, event.db_name)
+        self.replicator.state.last_processed_transaction = event.transaction_id
+        self.replicator.state.last_processed_transaction_non_uploaded = event.transaction_id
+        self.save_state_if_required(force=True)
 
     def handle_alter_query(self, query, db_name):
         self.replicator.converter.convert_alter_query(query, db_name)
@@ -307,13 +439,22 @@ class DbReplicatorRealtime:
             logger.info(f'CREATE TABLE: table {table_name} does not match config, skipping')
             return
 
-        mysql_structure, ch_structure = self.replicator.converter.parse_create_table_query(query)
+        mysql_structure, ch_structure = self.replicator.converter.parse_create_table_query(
+            query, allow_missing_primary_key=True,
+        )
         target_table_name = self.replicator.get_target_table_name(mysql_structure.table_name)
         ch_structure.table_name = target_table_name
+        ch_structure.if_not_exists = True
         self.replicator.state.tables_structure[mysql_structure.table_name] = (mysql_structure, ch_structure)
-        indexes = self.replicator.config.get_indexes(self.replicator.database, mysql_structure.table_name)
-        partition_bys = self.replicator.config.get_partition_bys(self.replicator.database, mysql_structure.table_name)
-        self.replicator.clickhouse_api.create_table(ch_structure, additional_indexes=indexes, additional_partition_bys=partition_bys)
+        if not ch_structure.primary_keys:
+            # Laravel and similar tools create the table first and add the
+            # primary key with a following ALTER TABLE.
+            logger.warning(
+                f'CREATE TABLE: table {table_name} has no primary key yet; '
+                'the ClickHouse table is created when one is added'
+            )
+            return
+        self.replicator.create_clickhouse_table(mysql_structure.table_name, ch_structure)
 
     def handle_drop_table_query(self, query, db_name):
         tokens = query.split()
@@ -336,8 +477,13 @@ class DbReplicatorRealtime:
         target_table_name = self.replicator.get_target_table_name(table_name)
         if table_name in self.replicator.state.tables_structure:
             self.replicator.state.tables_structure.pop(table_name)
+        self.records_to_insert.pop(table_name, None)
+        self.records_to_delete.pop(table_name, None)
+        self.records_to_delete_by_identity.pop(table_name, None)
         on_cluster = self.replicator.clickhouse_api.get_on_cluster_clause()
-        self.replicator.clickhouse_api.execute_command(f'DROP TABLE {"IF EXISTS" if if_exists else ""} `{db_name}`.`{target_table_name}` {on_cluster}')
+        # Always IF EXISTS: MySQL already validated the drop, and the ClickHouse
+        # table may be absent (no primary key yet, or a replayed event).
+        self.replicator.clickhouse_api.execute_command(f'DROP TABLE IF EXISTS `{db_name}`.`{target_table_name}` {on_cluster}')
 
     def handle_rename_table_query(self, query, db_name):
         tokens = query.split()
@@ -356,7 +502,7 @@ class DbReplicatorRealtime:
             src_db_name, src_table_name, matches_config = self.replicator.converter.get_db_and_table_name(tokens[0], db_name)
             dest_db_name, dest_table_name, _ = self.replicator.converter.get_db_and_table_name(tokens[2], db_name)
             if not matches_config:
-                return
+                continue
 
             if src_db_name != self.replicator.target_database or dest_db_name != self.replicator.target_database:
                 raise Exception('cross databases table renames not implemented', tokens)
@@ -365,9 +511,17 @@ class DbReplicatorRealtime:
             dest_target_table_name = self.replicator.get_target_table_name(dest_table_name)
             
             if src_table_name in self.replicator.state.tables_structure:
-                self.replicator.state.tables_structure[dest_table_name] = self.replicator.state.tables_structure.pop(src_table_name)
+                mysql_structure, ch_structure = self.replicator.state.tables_structure.pop(src_table_name)
+                mysql_structure.table_name = dest_table_name
+                ch_structure.table_name = dest_target_table_name
+                self.replicator.state.tables_structure[dest_table_name] = (mysql_structure, ch_structure)
+                if not ch_structure.primary_keys:
+                    # No ClickHouse table exists until the primary key is added.
+                    continue
 
             ch_clauses.append(f"`{src_db_name}`.`{src_target_table_name}` TO `{dest_db_name}`.`{dest_target_table_name}`")
+        if not ch_clauses:
+            return
         on_cluster = self.replicator.clickhouse_api.get_on_cluster_clause()
         self.replicator.clickhouse_api.execute_command(f'RENAME TABLE {", ".join(ch_clauses)} {on_cluster}')
 
@@ -400,6 +554,12 @@ class DbReplicatorRealtime:
             self.records_to_insert[table_name].clear()
         if table_name in self.records_to_delete:
             self.records_to_delete[table_name].clear()
+        if table_name in self.records_to_delete_by_identity:
+            self.records_to_delete_by_identity[table_name].clear()
+
+        if not self.replicator.state.tables_structure[table_name][1].primary_keys:
+            logger.info(f'TRUNCATE: table {table_name} has no ClickHouse table yet, skipping')
+            return
 
         target_table_name = self.replicator.get_target_table_name(table_name)
         # Execute TRUNCATE on ClickHouse
@@ -432,12 +592,15 @@ class DbReplicatorRealtime:
         need_delete_dump = False
         curr_time = time.time()
         has_pending_inserts = any(self.records_to_insert.values())
-        has_pending_deletes = any(self.records_to_delete.values())
+        has_pending_deletes = any(self.records_to_delete.values()) or any(self.records_to_delete_by_identity.values())
 
         if table_name is not None:
             if len(self.records_to_insert[table_name]) >= self.replicator.config.realtime_insert_flush_batch_size:
                 need_insert_dump = True
-            if len(self.records_to_delete[table_name]) >= self.replicator.config.realtime_delete_flush_batch_size:
+            pending_table_deletes = (
+                len(self.records_to_delete[table_name]) + len(self.records_to_delete_by_identity[table_name])
+            )
+            if pending_table_deletes >= self.replicator.config.realtime_delete_flush_batch_size:
                 need_delete_dump = True
 
         if (
@@ -459,7 +622,7 @@ class DbReplicatorRealtime:
 
         self.upload_records(can_flush_inserts=need_insert_dump, can_flush_deletes=need_delete_dump and can_flush_deletes)
 
-    def upload_records(self, can_flush_inserts=True, can_flush_deletes=True):
+    def upload_records(self, can_flush_inserts=True, can_flush_deletes=True, defer_deletes=True):
         logger.debug(
             f'upload records, to insert: {len(self.records_to_insert)}, to delete: {len(self.records_to_delete)}',
         )
@@ -490,7 +653,7 @@ class DbReplicatorRealtime:
                     table_name=target_table_name,
                     field_name=primary_key_names,
                     field_values=keys_to_remove,
-                    defer_on_backpressure=True,
+                    defer_on_backpressure=defer_deletes,
                 )
                 if erased:
                     self.records_to_delete[table_name].clear()
@@ -498,6 +661,19 @@ class DbReplicatorRealtime:
                     # ClickHouse is applying too many mutations right now;
                     # keep the keys queued and let a later flush retry them.
                     continue
+            for table_name, identities_to_remove in list(self.records_to_delete_by_identity.items()):
+                if not identities_to_remove:
+                    continue
+                _, ch_table_structure = self.replicator.state.tables_structure[table_name]
+                identity_ids = self._get_identity_column_ids(table_name, ch_table_structure)
+                erased = self.replicator.clickhouse_api.erase(
+                    table_name=self.replicator.get_target_table_name(table_name),
+                    field_name=[ch_table_structure.fields[idx].name for idx in identity_ids],
+                    field_values=identities_to_remove,
+                    defer_on_backpressure=defer_deletes,
+                )
+                if erased:
+                    identities_to_remove.clear()
             self.last_delete_upload_time = time.time()
 
         if not self.has_pending_records():
@@ -507,4 +683,8 @@ class DbReplicatorRealtime:
             logger.debug('state position is not advanced because realtime delete records are still buffered')
 
     def has_pending_records(self):
-        return any(self.records_to_insert.values()) or any(self.records_to_delete.values())
+        return (
+            any(self.records_to_insert.values()) or
+            any(self.records_to_delete.values()) or
+            any(self.records_to_delete_by_identity.values())
+        )

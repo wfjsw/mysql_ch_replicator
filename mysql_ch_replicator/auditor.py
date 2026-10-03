@@ -614,9 +614,11 @@ class OnlineRepairer(ConsistencyAuditor):
     malformed historical rows, while the running replicator's next normal batch is
     higher.  This never writes MySQL or the db-replicator state file.
 
-    It is an online converging repair, not a point-in-time snapshot. Normal realtime
-    replication resolves a concurrent source write; run another pass if an old queued
-    event was still in flight during the scan.
+    It is an online converging repair, not a point-in-time snapshot. Every batch is
+    re-read from MySQL right before it is written: rows deleted since the scan are not
+    re-inserted, rows written use their current values, and target-only rows are only
+    deleted if they are still absent.  Normal realtime replication resolves later
+    source writes.
     """
 
     def __init__(self, *args, repair_batch_size=1000, delete_missing_in_mysql=False,
@@ -634,6 +636,7 @@ class OnlineRepairer(ConsistencyAuditor):
         self._delete_keys = {}
         self._repair_primary_keys = {}
         self._repair_versions = {}
+        self._repair_keys = {}
         self.repaired_rows = 0
         self.deleted_rows = 0
 
@@ -644,6 +647,12 @@ class OnlineRepairer(ConsistencyAuditor):
         if max_version is None:
             max_version = self.clickhouse_api.version_initial_value
         self._repair_structures[table_name] = (target_table_name, clickhouse_structure)
+        key_ids = list(mysql_structure.primary_key_ids)
+        self._repair_keys[table_name] = (
+            mysql_structure,
+            key_ids,
+            [clickhouse_structure.fields[idx].field_type for idx in key_ids],
+        )
         self._repair_records.setdefault(table_name, [])
         self._delete_keys.setdefault(table_name, [])
         self._repair_primary_keys[table_name] = list(mysql_structure.primary_keys)
@@ -676,11 +685,34 @@ class OnlineRepairer(ConsistencyAuditor):
             return f"'{escaped}'"
         raise ValueError(f'unsupported primary key value for delete: {value!r}')
 
+    def _current_source_records(self, table_name, records):
+        """Re-read ``records`` from MySQL by primary key; returns {key: current record}."""
+        mysql_structure, key_ids, key_types = self._repair_keys[table_name]
+        _, clickhouse_structure = self._repair_structures[table_name]
+        raw_records = self.mysql_api.get_records_by_keys(
+            table_name, self._repair_primary_keys[table_name],
+            [self._bind_key(record, key_ids) for record in records],
+        )
+        current = self.converter.convert_records(raw_records, mysql_structure, clickhouse_structure)
+        return {self._hashable_key(record, key_ids, key_types): record for record in current}
+
     def _flush_repairs(self, table_name):
         records = self._repair_records.get(table_name, [])
         if not records:
             return
         target_table_name, clickhouse_structure = self._repair_structures[table_name]
+        _, key_ids, key_types = self._repair_keys[table_name]
+        # The scan may be minutes old: write only rows that still exist, with
+        # their current values.  Re-inserting a row realtime already deleted
+        # would resurrect it permanently.
+        current = self._current_source_records(table_name, records)
+        records = []
+        for key in dict.fromkeys(self._hashable_key(record, key_ids, key_types) for record in self._repair_records[table_name]):
+            if key in current:
+                records.append(current[key])
+        self._repair_records[table_name] = []
+        if not records:
+            return
         repair_version = self._repair_versions[table_name]
         self.clickhouse_api.insert(
             target_table_name,
@@ -689,20 +721,34 @@ class OnlineRepairer(ConsistencyAuditor):
             record_versions=[repair_version] * len(records),
         )
         self.repaired_rows += len(records)
-        self._repair_records[table_name] = []
 
     def _flush_deletes(self, table_name):
-        keys = self._delete_keys.get(table_name, [])
+        clickhouse_records = self._delete_keys.get(table_name, [])
+        if not clickhouse_records:
+            return
+        target_table_name, clickhouse_structure = self._repair_structures[table_name]
+        _, key_ids, key_types = self._repair_keys[table_name]
+        # Delete only rows that are still absent from MySQL: one inserted since the
+        # scan may already have been replicated, and deleting it would lose it.
+        current = self._current_source_records(table_name, clickhouse_records)
+        field_names = [field.name for field in clickhouse_structure.fields]
+        keys = []
+        for record in clickhouse_records:
+            if self._hashable_key(record, key_ids, key_types) in current:
+                continue
+            keys.append(','.join(
+                self._clickhouse_literal(record[field_names.index(name)])
+                for name in self._repair_primary_keys[table_name]
+            ))
+        self._delete_keys[table_name] = []
         if not keys:
             return
-        target_table_name, _ = self._repair_structures[table_name]
         self.clickhouse_api.erase(
             target_table_name,
             self._repair_primary_keys[table_name],
             keys,
         )
         self.deleted_rows += len(keys)
-        self._delete_keys[table_name] = []
 
     def _record_difference(
             self, report, kind, key, field_names, field_types, source_record=None, clickhouse_record=None,
@@ -724,10 +770,7 @@ class OnlineRepairer(ConsistencyAuditor):
         if kind == 'missing_in_mysql':
             if self.delete_missing_in_mysql:
                 keys = self._delete_keys[report.table]
-                keys.append(','.join(
-                    self._clickhouse_literal(clickhouse_record[field_names.index(name)])
-                    for name in self._repair_primary_keys[report.table]
-                ))
+                keys.append(clickhouse_record)
                 if len(keys) >= self.repair_batch_size:
                     self._flush_deletes(report.table)
             return

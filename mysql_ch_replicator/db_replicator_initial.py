@@ -172,7 +172,7 @@ class DbReplicatorInitial:
         if curr_time - self.last_save_state_time < self.SAVE_STATE_INTERVAL and not force:
             return
         self.last_save_state_time = curr_time
-        self.replicator.state.tables_last_record_version = self.replicator.clickhouse_api.tables_last_record_version
+        self.replicator.state.tables_last_record_version = self.replicator.clickhouse_api.tables_reserved_record_version
         self.replicator.state.save()
 
     def get_structure_signature(self, create_statement):
@@ -1109,10 +1109,11 @@ class DbReplicatorInitial:
         max_version = self.replicator.clickhouse_api.get_max_record_version(target_table_name)
         
         if max_version is not None and max_version > 0:
-            current_version = self.replicator.state.tables_last_record_version.get(table_name, 0)
+            # Versions are tracked by target table name, like ClickhouseApi.insert().
+            current_version = self.replicator.clickhouse_api.get_last_used_version(target_table_name)
             if max_version > current_version:
-                logger.info(f"Updating record version for table {table_name} from {current_version} to {max_version}")
-                self.replicator.state.tables_last_record_version[table_name] = max_version
+                logger.info(f"Updating record version for table {target_table_name} from {current_version} to {max_version}")
+                self.replicator.clickhouse_api.ensure_version_at_least(target_table_name, max_version)
                 self.replicator.state.save()
             else:
                 logger.info(f"Current version {current_version} is already up-to-date with ClickHouse version {max_version}")

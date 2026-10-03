@@ -1,0 +1,31 @@
+mysql:
+  host: 'localhost'
+  port: 9307
+  user: 'root'
+  password: 'admin'
+
+clickhouse:
+  host: 'localhost'
+  port: 9123
+  user: 'default'
+  password: 'admin'
+
+binlog_replicator:
+  data_dir: '/app/binlog/'
+  records_per_file: 100000
+
+databases: '*test*'
+log_level: 'debug'
+optimize_interval: 3
+check_db_updated_interval: 3
+
+# same shape as the production wallet journal overrides
+order_bys:
+  - databases: 'replication-test_db'
+    tables: ['journals']
+    order_by: 'ref_type, date, character_id, id'
+
+partition_bys:
+  - databases: 'replication-test_db'
+    tables: ['journals']
+    partition_by: 'toYYYYMM(date)'

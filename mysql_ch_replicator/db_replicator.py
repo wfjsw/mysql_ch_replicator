@@ -66,6 +66,14 @@ class State:
         self.last_processed_transaction_non_uploaded = data['last_processed_transaction']
         self.status = Status(data['status'])
         self.tables_last_record_version = data['tables_last_record_version']
+        if not data.get('tables_last_record_version_reserved', False):
+            # Older states saved the in-memory counter only every few seconds, so
+            # ClickHouse may already hold higher versions written before a crash.
+            # Skip a full reservation block once so new rows always win.
+            self.tables_last_record_version = {
+                table_name: version + ClickhouseApi.VERSION_RESERVATION_SIZE
+                for table_name, version in self.tables_last_record_version.items()
+            }
         self.initial_replication_table = data['initial_replication_table']
         self.initial_replication_max_primary_key = data['initial_replication_max_primary_key']
         self.initial_replication_table_checkpoints = data.get('initial_replication_table_checkpoints', {})
@@ -86,6 +94,7 @@ class State:
             'last_processed_transaction': self.last_processed_transaction,
             'status': self.status.value,
             'tables_last_record_version': self.tables_last_record_version,
+            'tables_last_record_version_reserved': True,
             'initial_replication_table': self.initial_replication_table,
             'initial_replication_max_primary_key': self.initial_replication_max_primary_key,
             'initial_replication_table_checkpoints': self.initial_replication_table_checkpoints,
@@ -210,7 +219,7 @@ class DbReplicator:
         self.converter = MysqlToClickhouseConverter(self)
         self.data_reader = DataReader(config.binlog_replicator, database)
         self.state = self.create_state()
-        self.clickhouse_api.tables_last_record_version = self.state.tables_last_record_version
+        self.bind_record_versions()
         self.stats = Statistics()
         self.start_time = time.time()
         
@@ -222,6 +231,27 @@ class DbReplicator:
 
     def create_state(self):
         return State(self.state_path)
+
+    def bind_record_versions(self):
+        """Persist each version reservation before ClickHouse can see versions from it.
+
+        The state stores reservation ceilings rather than the last used versions, so
+        a restart after a crash never reuses versions that already reached ClickHouse.
+        """
+        self.clickhouse_api.tables_reserved_record_version = self.state.tables_last_record_version
+        self.clickhouse_api.tables_last_record_version = dict(self.state.tables_last_record_version)
+        self.clickhouse_api.on_version_reservation = self.state.save
+
+    def create_clickhouse_table(self, table_name, ch_structure):
+        indexes = self.config.get_indexes(self.database, table_name)
+        partition_bys = self.config.get_partition_bys(self.database, table_name)
+        order_bys = self.config.get_order_bys(self.database, table_name)
+        self.clickhouse_api.create_table(
+            ch_structure,
+            additional_indexes=indexes,
+            additional_partition_bys=partition_bys,
+            additional_order_bys=order_bys,
+        )
 
     def get_target_table_name(self, source_table: str) -> str:
         return self.config.get_target_table_name(self.database, source_table)
@@ -249,6 +279,7 @@ class DbReplicator:
                     logger.warning('will run replication from scratch')
                     self.state.remove()
                     self.state = self.create_state()
+                    self.bind_record_versions()
 
             if self.state.status == Status.RUNNING_REALTIME_REPLICATION:
                 self.run_realtime_replication()
