@@ -448,6 +448,8 @@ class MysqlToClickhouseConverter:
                 # For types with a defined fractional part, use a Decimal mapping.
                 return f"Decimal({precision}, {scale})"
 
+        if mysql_type == 'int unsigned':
+            return 'UInt32'
         if mysql_type == 'int':
             if is_unsigned:
                 return 'UInt32'
@@ -601,7 +603,9 @@ class MysqlToClickhouseConverter:
             if mysql_field_type.startswith('time') and 'String' in clickhouse_field_type:
                 clickhouse_field_value = str(mysql_field_value)
             if mysql_field_type == 'json' and 'String' in clickhouse_field_type:
-                if not isinstance(clickhouse_field_value, str):
+                if isinstance(clickhouse_field_value, bytes):
+                    clickhouse_field_value = clickhouse_field_value.decode('utf-8')
+                elif clickhouse_field_value is not None and not isinstance(clickhouse_field_value, str):
                     clickhouse_field_value = json.dumps(convert_bytes(clickhouse_field_value))
 
             if mysql_field_type.startswith('point'):
