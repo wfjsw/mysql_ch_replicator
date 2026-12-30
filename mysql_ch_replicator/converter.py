@@ -448,6 +448,8 @@ class MysqlToClickhouseConverter:
                 # For types with a defined fractional part, use a Decimal mapping.
                 return f"Decimal({precision}, {scale})"
 
+        if mysql_type == 'int unsigned':
+            return 'UInt32'
         if mysql_type == 'int':
             if is_unsigned:
                 return 'UInt32'
